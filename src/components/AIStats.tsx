@@ -1,11 +1,10 @@
-import React from 'react';
-import { LineChart, Line, XAxis, YAxis, Tooltip, Legend } from 'recharts';
 
 interface AIStatsProps {
   metrics: {
     episodeCount: number;
     averageReward: number;
     averageSteps: number;
+    averagePillars: number;
     averageTime: number;
     epsilon: number;
   } | null;
@@ -21,7 +20,7 @@ export function AIStats({ metrics }: AIStatsProps) {
         <p>Episodes: {metrics.episodeCount}</p>
         <p>Avg Reward: {metrics.averageReward.toFixed(2)}</p>
         <p>Avg Steps: {metrics.averageSteps.toFixed(0)}</p>
-        <p>Avg Time: {(metrics.averageTime / 1000).toFixed(1)}s</p>
+        <p>Avg Pillars: {metrics.averagePillars.toFixed(1)} / 8</p>
         <p>Exploration: {(metrics.epsilon * 100).toFixed(1)}%</p>
       </div>
     </div>

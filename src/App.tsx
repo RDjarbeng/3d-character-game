@@ -4,6 +4,18 @@ import { Character, characterList } from './components/Character';
 import { Environment } from './components/Environment';
 import { Controls } from './components/Controls';
 import { ChevronLeft, ChevronRight, Trophy, Timer, Crown, Bot } from 'lucide-react';
+import { QAgent } from './ai/QAgent';
+import { AIStats } from './components/AIStats';
+
+const PRETRAIN_EPISODES = 400;
+
+function createAgent() {
+  const agent = new QAgent();
+  // Fresh (or old-format) table: learn offline first so the on-screen AI isn't
+  // wandering for minutes. Takes well under a second.
+  if (agent.trainedEpisodes < PRETRAIN_EPISODES) agent.pretrain(PRETRAIN_EPISODES - agent.trainedEpisodes);
+  return agent;
+}
 
 function LoadingScreen() {
   return (
@@ -68,6 +80,13 @@ function App() {
   const [currentTime, setCurrentTime] = useState(0);
   const [showCharacterSelect, setShowCharacterSelect] = useState(false);
   const [isAIPlaying, setIsAIPlaying] = useState(false);
+  const [agent] = useState(createAgent);
+  const [aiMetrics, setAIMetrics] = useState(() => agent.getPerformanceMetrics());
+
+  useEffect(() => {
+    const timer = setInterval(() => setAIMetrics(agent.getPerformanceMetrics()), 500);
+    return () => clearInterval(timer);
+  }, [agent]);
   const [highScores, setHighScores] = useState<Record<number, HighScore>>(() => {
     const saved = localStorage.getItem('highScores');
     return saved ? JSON.parse(saved) : {};
@@ -82,14 +101,18 @@ function App() {
     }
   }, [startTime, gameCompleted]);
 
+  // Dedup inside the updater: several frames can report the same hit before the
+  // next render, and checking the closed-over array let duplicates through.
   const handlePillarDestroyed = useCallback((position: [number, number, number]) => {
-    if (!destroyedPillars.some(p => 
-      Math.abs(p[0] - position[0]) < 0.1 && 
-      Math.abs(p[2] - position[2]) < 0.1
-    )) {
-      setDestroyedPillars(prev => [...prev, position]);
-      setScore(prev => prev + 100);
-    }
+    setDestroyedPillars(prev =>
+      prev.some(p => Math.abs(p[0] - position[0]) < 0.1 && Math.abs(p[2] - position[2]) < 0.1)
+        ? prev
+        : [...prev, position]
+    );
+  }, []);
+
+  useEffect(() => {
+    setScore(destroyedPillars.length * 100);
   }, [destroyedPillars]);
 
   useEffect(() => {
@@ -223,6 +246,8 @@ function App() {
               index={selectedCharacter}
               position={[0, 0, 0]}
               onPillarDestroyed={handlePillarDestroyed}
+              destroyedPillars={destroyedPillars}
+              agent={agent}
               isAI={isAIPlaying}
             />
             <Environment
@@ -234,6 +259,8 @@ function App() {
           </Suspense>
         </Canvas>
       </ErrorBoundary>
+
+      {isAIPlaying && <AIStats metrics={aiMetrics} />}
 
       {/* Instructions */}
       <div className="absolute bottom-4 left-4 right-4 text-white text-center">

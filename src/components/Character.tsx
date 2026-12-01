@@ -1,8 +1,9 @@
-import { useRef, useEffect, useState } from 'react';
+import { useRef, useEffect } from 'react';
 import { useFrame } from '@react-three/fiber';
 import { Box, Sphere } from '@react-three/drei';
 import * as THREE from 'three';
 import { QAgent } from '../ai/QAgent';
+import { PILLARS, Vec3, physicsStep, actionToVelocity, stateKey, transitionReward, pillarIndex } from '../ai/env';
 
 const characters = [
   {
@@ -43,22 +44,30 @@ const characters = [
 
 interface CharacterProps {
   index: number;
-  position: [number, number, number];
-  onPillarDestroyed: (position: [number, number, number]) => void;
+  position: Vec3;
+  onPillarDestroyed: (position: Vec3) => void;
+  destroyedPillars: Vec3[];
+  agent: QAgent;
   isAI?: boolean;
 }
 
-export function Character({ index, position: initialPosition, onPillarDestroyed, isAI = false }: CharacterProps) {
+export function Character({ index, position: initialPosition, onPillarDestroyed, destroyedPillars, agent, isAI = false }: CharacterProps) {
   const groupRef = useRef<THREE.Group | THREE.Mesh>();
-  const positionRef = useRef<[number, number, number]>([...initialPosition]);
-  const velocityRef = useRef<[number, number, number]>([0, 0, 0]);
+  const positionRef = useRef<Vec3>([...initialPosition]);
+  const velocityRef = useRef<Vec3>([0, 0, 0]);
   const rotationRef = useRef(0);
   const SelectedCharacter = characters[index].Component;
   const characterRadius = characters[index].radius;
   const characterSpeed = characters[index].speed;
-  const [agent] = useState(() => new QAgent());
-  const lastPositionRef = useRef<[number, number, number]>([...initialPosition]);
-  const lastActionRef = useRef<string>('none');
+  // Pillars still standing, tracked here so a hit counts on the same frame
+  // (App's state only catches up on the next render).
+  const remainingRef = useRef<number[]>(PILLARS.map((_, i) => i));
+  const episodeStartRef = useRef(Date.now());
+
+  useEffect(() => {
+    const destroyed = new Set(destroyedPillars.map(pillarIndex));
+    remainingRef.current = remainingRef.current.filter(i => !destroyed.has(i));
+  }, [destroyedPillars]);
 
   useEffect(() => {
     if (groupRef.current) {
@@ -69,137 +78,106 @@ export function Character({ index, position: initialPosition, onPillarDestroyed,
   }, [index]);
 
   useEffect(() => {
-    if (!isAI) {
-      const handleKeyDown = (event: KeyboardEvent) => {
-        switch (event.key) {
-          case 'ArrowUp':
-            velocityRef.current[2] = -characterSpeed;
-            if (index === 0) rotationRef.current = Math.PI;
-            break;
-          case 'ArrowDown':
-            velocityRef.current[2] = characterSpeed;
-            if (index === 0) rotationRef.current = 0;
-            break;
-          case 'ArrowLeft':
-            velocityRef.current[0] = -characterSpeed;
-            if (index === 0) rotationRef.current = -Math.PI / 2;
-            break;
-          case 'ArrowRight':
-            velocityRef.current[0] = characterSpeed;
-            if (index === 0) rotationRef.current = Math.PI / 2;
-            break;
-        }
-      };
-
-      const handleKeyUp = (event: KeyboardEvent) => {
-        switch (event.key) {
-          case 'ArrowUp':
-          case 'ArrowDown':
-            velocityRef.current[2] = 0;
-            break;
-          case 'ArrowLeft':
-          case 'ArrowRight':
-            velocityRef.current[0] = 0;
-            break;
-        }
-      };
-
-      window.addEventListener('keydown', handleKeyDown);
-      window.addEventListener('keyup', handleKeyUp);
-
-      return () => {
-        window.removeEventListener('keydown', handleKeyDown);
-        window.removeEventListener('keyup', handleKeyUp);
-      };
+    // Stop any leftover motion when switching between AI and keyboard control.
+    velocityRef.current = [0, 0, 0];
+    if (isAI) {
+      episodeStartRef.current = Date.now();
+      return;
     }
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      switch (event.key) {
+        case 'ArrowUp':
+          velocityRef.current[2] = -characterSpeed;
+          if (index === 0) rotationRef.current = Math.PI;
+          break;
+        case 'ArrowDown':
+          velocityRef.current[2] = characterSpeed;
+          if (index === 0) rotationRef.current = 0;
+          break;
+        case 'ArrowLeft':
+          velocityRef.current[0] = -characterSpeed;
+          if (index === 0) rotationRef.current = -Math.PI / 2;
+          break;
+        case 'ArrowRight':
+          velocityRef.current[0] = characterSpeed;
+          if (index === 0) rotationRef.current = Math.PI / 2;
+          break;
+      }
+    };
+
+    const handleKeyUp = (event: KeyboardEvent) => {
+      switch (event.key) {
+        case 'ArrowUp':
+        case 'ArrowDown':
+          velocityRef.current[2] = 0;
+          break;
+        case 'ArrowLeft':
+        case 'ArrowRight':
+          velocityRef.current[0] = 0;
+          break;
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    window.addEventListener('keyup', handleKeyUp);
+
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('keyup', handleKeyUp);
+    };
   }, [index, characterSpeed, isAI]);
 
   useFrame(() => {
-    if (groupRef.current) {
-      if (isAI) {
-        // Get remaining pillars
-        const pillars = getPillarPositions();
-        
-        // Choose action based on current state
-        const action = agent.chooseAction(positionRef.current, pillars);
-        
-        // Apply action
+    if (!groupRef.current) return;
+    const pos = positionRef.current;
+    const remaining = remainingRef.current;
+    const aiActive = isAI && remaining.length > 0;
+
+    // AI: observe state, act. Learning happens after the move, on the real transition.
+    const state = aiActive ? stateKey(pos, remaining) : '';
+    const action = aiActive ? agent.chooseAction(state) : null;
+    if (action) {
+      velocityRef.current = actionToVelocity(action, characterSpeed);
+      if (index === 0) {
+        rotationRef.current = { up: Math.PI, down: 0, left: -Math.PI / 2, right: Math.PI / 2 }[action];
+      }
+    }
+
+    const { next, hits } = physicsStep(pos, velocityRef.current, remaining, characterRadius);
+    const nextRemaining = remaining.filter(i => !hits.includes(i));
+    for (const i of hits) onPillarDestroyed(PILLARS[i]);
+
+    if (action) {
+      const reward = transitionReward(pos, remaining, next, nextRemaining, hits.length);
+      const terminal = nextRemaining.length === 0;
+      agent.learn(state, action, reward, stateKey(next, nextRemaining), terminal);
+      if (hits.length) agent.recordPillarDestroyed(hits.length);
+      if (terminal) {
+        agent.completeEpisode(Date.now() - episodeStartRef.current);
         velocityRef.current = [0, 0, 0];
-        switch (action) {
-          case 'up':
-            velocityRef.current[2] = -characterSpeed;
-            break;
-          case 'down':
-            velocityRef.current[2] = characterSpeed;
-            break;
-          case 'left':
-            velocityRef.current[0] = -characterSpeed;
-            break;
-          case 'right':
-            velocityRef.current[0] = characterSpeed;
-            break;
-        }
-
-        // Calculate reward based on pillar destruction and movement
-        const reward = calculateReward(positionRef.current, pillars);
-        
-        // Learn from the previous action
-        agent.learn(
-          lastPositionRef.current,
-          lastActionRef.current,
-          reward,
-          positionRef.current,
-          pillars
-        );
-
-        // Update references for next frame
-        lastPositionRef.current = [...positionRef.current];
-        lastActionRef.current = action;
       }
+    }
 
-      const nextPosition = [
-        positionRef.current[0] + velocityRef.current[0],
-        positionRef.current[1],
-        positionRef.current[2] + velocityRef.current[2]
-      ] as [number, number, number];
+    remainingRef.current = nextRemaining;
+    positionRef.current = next;
+    groupRef.current.position.set(...next);
 
-      // Check collisions with pillars
-      const pillars = getPillarPositions();
-      for (const pillar of pillars) {
-        const dx = nextPosition[0] - pillar[0];
-        const dz = nextPosition[2] - pillar[2];
-        const distance = Math.sqrt(dx * dx + dz * dz);
-        
-        if (distance < (characterRadius + 0.3)) {
-          onPillarDestroyed(pillar);
-        }
+    if (index === 1) {
+      const rollSpeed = 2;
+      if (velocityRef.current[2] !== 0) {
+        groupRef.current.rotation.x -= velocityRef.current[2] * rollSpeed;
       }
+      if (velocityRef.current[0] !== 0) {
+        groupRef.current.rotation.z -= velocityRef.current[0] * rollSpeed;
+      }
+    } else {
+      const currentRotation = groupRef.current.rotation.y;
+      const targetRotation = rotationRef.current;
+      const rotationDiff = targetRotation - currentRotation;
 
-      // Update position with bounds checking
-      positionRef.current = [
-        Math.max(-4, Math.min(4, nextPosition[0])),
-        nextPosition[1],
-        Math.max(-4, Math.min(4, nextPosition[2]))
-      ];
-
-      groupRef.current.position.set(...positionRef.current);
-
-      if (index === 1) {
-        const rollSpeed = 2;
-        if (velocityRef.current[2] !== 0) {
-          groupRef.current.rotation.x -= velocityRef.current[2] * rollSpeed;
-        }
-        if (velocityRef.current[0] !== 0) {
-          groupRef.current.rotation.z -= velocityRef.current[0] * rollSpeed;
-        }
-      } else {
-        const currentRotation = groupRef.current.rotation.y;
-        const targetRotation = rotationRef.current;
-        const rotationDiff = targetRotation - currentRotation;
-        
-        if (Math.abs(rotationDiff) > 0.01) {
-          groupRef.current.rotation.y += rotationDiff * 0.1;
-        }
+      if (Math.abs(rotationDiff) > 0.01) {
+        groupRef.current.rotation.y += rotationDiff * 0.1;
       }
     }
   });
@@ -209,44 +187,6 @@ export function Character({ index, position: initialPosition, onPillarDestroyed,
       <SelectedCharacter position={[0, 0, 0]} rotation={rotationRef.current} />
     </group>
   );
-}
-
-function getPillarPositions(): [number, number, number][] {
-  const positions: [number, number, number][] = [];
-  const radius = 4;
-  for (let i = 0; i < 8; i++) {
-    const angle = (i / 8) * Math.PI * 2;
-    const x = Math.cos(angle) * radius;
-    const z = Math.sin(angle) * radius;
-    positions.push([x, 0.75, z]);
-  }
-  return positions;
-}
-
-function calculateReward(position: [number, number, number], pillars: [number, number, number][]): number {
-  let reward = -0.1; // Small negative reward for each step to encourage efficiency
-
-  // Find distance to nearest pillar
-  let minDist = Infinity;
-  for (const pillar of pillars) {
-    const dist = Math.sqrt(
-      Math.pow(position[0] - pillar[0], 2) + 
-      Math.pow(position[2] - pillar[2], 2)
-    );
-    minDist = Math.min(minDist, dist);
-  }
-
-  // Reward for being close to pillars
-  if (minDist < 1) {
-    reward += (1 - minDist) * 0.5;
-  }
-
-  // Penalty for being at the bounds
-  if (Math.abs(position[0]) > 3.5 || Math.abs(position[2]) > 3.5) {
-    reward -= 0.2;
-  }
-
-  return reward;
 }
 
 export const characterList = characters;
