@@ -1,4 +1,5 @@
 import { saveToLocalStorage, loadFromLocalStorage } from './storage';
+import { ACTIONS, Action, PillarEnv } from './env';
 
 interface PerformanceMetrics {
   episodeReward: number;
@@ -7,246 +8,156 @@ interface PerformanceMetrics {
   completionTime: number;
 }
 
-let agent_epsilon=0.5
+// Bumped from 'qagent_progress': tables saved by the old agent used a different
+// state encoding and a broken reward, so they must not be loaded.
+const STORAGE_KEY = 'qagent_progress_v2';
+
 export class QAgent {
-  private qTable: Map<string, Map<string, number>>;
-  private learningRate: number;
-  private discountFactor: number;
-  private epsilon: number;
-  private actions: string[];
-  private metrics: PerformanceMetrics[];
-  private currentEpisode: PerformanceMetrics;
-  private episodeCount: number;
+  private qTable = new Map<string, number[]>();
+  readonly learningRate = 0.1;
+  readonly discountFactor: number;
+  private readonly epsilonStart = 1.0;
+  private readonly epsilonMin = 0.02;
+  private readonly epsilonDecayEpisodes = 300;
+  private metrics: PerformanceMetrics[] = [];
+  private currentEpisode = QAgent.emptyEpisode();
+  private episodeCount = 0;
+  private stepsSinceSave = 0;
 
-  constructor() {
-    this.qTable = new Map();
-    this.learningRate = 0.1;
-    this.discountFactor = 0.9;
-    this.epsilon = agent_epsilon;
-    this.actions = ['up', 'down', 'left', 'right', 'none'];
-    this.metrics = [];
-    this.episodeCount = 0;
-    this.currentEpisode = this.initializeEpisodeMetrics();
-    
-    // Load previously learned Q-table if available
-    this.loadProgress();
+  private persist: boolean;
+
+  constructor(options: { persist?: boolean; discountFactor?: number } = {}) {
+    this.persist = options.persist ?? true;
+    this.discountFactor = options.discountFactor ?? 0.9;
+    if (this.persist) this.loadProgress();
   }
 
-  getMovingAverageMetrics(windowSize: number = 10) {
-    const recentMetrics = this.metrics.slice(-windowSize);
-    const averageReward = recentMetrics.reduce((sum, m) => sum + m.episodeReward, 0) / recentMetrics.length;
-    const averageSteps = recentMetrics.reduce((sum, m) => sum + m.episodeSteps, 0) / recentMetrics.length;
-    const averageTime = recentMetrics.reduce((sum, m) => sum + m.completionTime, 0) / recentMetrics.length;
-    const averagePillars = recentMetrics.reduce((sum, m) => sum + m.pillarsDestroyed, 0) / recentMetrics.length;
-  
-    return { averageReward, averageSteps, averageTime, averagePillars };
+  private static emptyEpisode(): PerformanceMetrics {
+    return { episodeReward: 0, episodeSteps: 0, pillarsDestroyed: 0, completionTime: 0 };
   }
-  
-  private hasPerformancePlateau(windowSize: number = 10, threshold: number = 0.01): boolean {
-    if (this.metrics.length < windowSize * 2) {
-      // Not enough data to detect a plateau
-      return false;
+
+  get epsilon(): number {
+    const frac = Math.min(1, this.episodeCount / this.epsilonDecayEpisodes);
+    return this.epsilonStart + (this.epsilonMin - this.epsilonStart) * frac;
+  }
+
+  get trainedEpisodes(): number {
+    return this.episodeCount;
+  }
+
+  private q(state: string): number[] {
+    let row = this.qTable.get(state);
+    if (!row) {
+      row = ACTIONS.map(() => 0);
+      this.qTable.set(state, row);
     }
-  
-    // Calculate moving averages for two consecutive windows
-    const recentMetrics = this.metrics.slice(-windowSize);
-    const previousMetrics = this.metrics.slice(-windowSize * 2, -windowSize);
-  
-    const recentAverageReward = recentMetrics.reduce((sum, m) => sum + m.episodeReward, 0) / recentMetrics.length;
-    const previousAverageReward = previousMetrics.reduce((sum, m) => sum + m.episodeReward, 0) / previousMetrics.length;
-  
-    // Check if the improvement is below the threshold
-    return Math.abs(recentAverageReward - previousAverageReward) < threshold;
-  }
-  
-  private initializeEpisodeMetrics(): PerformanceMetrics {
-    return {
-      episodeReward: 0,
-      episodeSteps: 0,
-      pillarsDestroyed: 0,
-      completionTime: 0
-    };
+    return row;
   }
 
-  private getState(position: [number, number, number], pillars: [number, number, number][]): string {
-    const x = Math.round(position[0] * 2) / 2;
-    const z = Math.round(position[2] * 2) / 2;
-    
-    let nearestPillar: [number, number, number] | null = null;
-    let minDist = Infinity;
-  
-    console.log("Available pillars for state calculation:", pillars);
-  
-    for (const pillar of pillars) {
-      const dist = Math.sqrt(
-        Math.pow(position[0] - pillar[0], 2) + 
-        Math.pow(position[2] - pillar[2], 2)
-      );
-      if (dist < minDist) {
-        minDist = dist;
-        nearestPillar = pillar;
-      }
-    }
-  
-    console.log('Nearest pillar:', nearestPillar);
-  
-    return nearestPillar 
-      ? `${x},${z}:${nearestPillar[0]},${nearestPillar[2]}` 
-      : `${x},${z}:none`;
-  }
-  
-
-  private getQValue(state: string, action: string): number {
-    if (!this.qTable.has(state)) {
-      this.qTable.set(state, new Map());
-    }
-    const actionValues = this.qTable.get(state)!;
-    if (!actionValues.has(action)) {
-      actionValues.set(action, 0);
-    }
-    return actionValues.get(action)!;
+  /** Greedy action with random tie-breaking (old code always picked the first tied action). */
+  private greedy(state: string): number {
+    const row = this.q(state);
+    const best = Math.max(...row);
+    const ties = row.flatMap((v, i) => (v === best ? [i] : []));
+    return ties[Math.floor(Math.random() * ties.length)];
   }
 
-  private setQValue(state: string, action: string, value: number) {
-    if (!this.qTable.has(state)) {
-      this.qTable.set(state, new Map());
+  chooseAction(state: string, explore = true): Action {
+    if (explore && Math.random() < this.epsilon) {
+      return ACTIONS[Math.floor(Math.random() * ACTIONS.length)];
     }
-    this.qTable.get(state)!.set(action, value);
+    return ACTIONS[this.greedy(state)];
   }
 
-  chooseAction(position: [number, number, number], pillars: [number, number, number][]): string {
-    const state = this.getState(position, pillars);
-  
-    // Slow down epsilon decay and set a minimum threshold
-    this.epsilon = Math.max(0.2, this.epsilon * (1 - this.episodeCount / 10000)); // Minimum epsilon = 0.2
-  
-    // console.log("Current epsilon:", this.epsilon);
-  
-    if (Math.random() < this.epsilon) {
-      const randomAction = this.actions[Math.floor(Math.random() * this.actions.length)];
-      console.log("Exploring with random action:", randomAction);
-      return randomAction;
-    }
-  
-    let bestAction = 'none';
-    let bestValue = -Infinity;
-  
-    for (const action of this.actions) {
-      const value = this.getQValue(state, action);
-      if (value > bestValue) {
-        bestValue = value;
-        bestAction = action;
-      }
-    }
-  
-    console.log("Exploiting with best action:", bestAction);
-    return bestAction;
-  }
-  
-  
+  /**
+   * One-step Q-learning on (s, a, r, s').
+   * terminal=true means the episode really ended (all pillars gone), so there is
+   * no future value to bootstrap from. A step-limit cut-off is NOT terminal.
+   */
+  learn(state: string, action: Action, reward: number, nextState: string, terminal: boolean) {
+    const row = this.q(state);
+    const a = ACTIONS.indexOf(action);
+    const target = terminal ? reward : reward + this.discountFactor * Math.max(...this.q(nextState));
+    row[a] += this.learningRate * (target - row[a]);
 
-  learn(
-    oldState: [number, number, number],
-    action: string,
-    reward: number,
-    newState: [number, number, number],
-    pillars: [number, number, number][]
-  ) {
-    const oldStateStr = this.getState(oldState, pillars);
-    const newStateStr = this.getState(newState, pillars);
-
-    // Update episode metrics
     this.currentEpisode.episodeReward += reward;
     this.currentEpisode.episodeSteps += 1;
-
-    // Get current Q-value
-    const currentQ = this.getQValue(oldStateStr, action);
-
-    // Find max Q-value for next state
-    let maxNextQ = -Infinity;
-    for (const nextAction of this.actions) {
-      const nextQ = this.getQValue(newStateStr, nextAction);
-      maxNextQ = Math.max(maxNextQ, nextQ);
-    }
-
-    // Q-learning update rule
-    const newQ = currentQ + this.learningRate * (
-      reward + this.discountFactor * maxNextQ - currentQ
-    );
-
-    this.setQValue(oldStateStr, action, newQ);
-
-    // Save progress periodically
-    if (this.currentEpisode.episodeSteps % 100 === 0 || this.episodeCount % 10 === 0) {
-      this.saveProgress();
-    }
-    
+    if (this.persist && ++this.stepsSinceSave >= 300) this.saveProgress();
   }
 
-  completeEpisode(success: boolean, timeElapsed: number) {
+  recordPillarDestroyed(count = 1) {
+    this.currentEpisode.pillarsDestroyed += count;
+  }
+
+  completeEpisode(timeElapsed: number) {
     this.currentEpisode.completionTime = timeElapsed;
     this.metrics.push({ ...this.currentEpisode });
-    
-    // Keep only last 100 episodes of metrics
-    if (this.metrics.length > 100) {
-      this.metrics.shift();
-    }
-
+    if (this.metrics.length > 100) this.metrics.shift();
     this.episodeCount++;
-    this.currentEpisode = this.initializeEpisodeMetrics();
-    this.saveProgress();
+    this.currentEpisode = QAgent.emptyEpisode();
+    if (this.persist) this.saveProgress();
+  }
+
+  /**
+   * Train offline on the headless copy of the game. Thousands of episodes run in
+   * well under a second, so the on-screen AI starts out competent instead of
+   * wandering for minutes at 60 steps per second.
+   */
+  pretrain(episodes: number, env = new PillarEnv()) {
+    const persist = this.persist;
+    this.persist = false;
+    for (let e = 0; e < episodes; e++) {
+      let s = env.reset();
+      for (;;) {
+        const a = this.chooseAction(s);
+        const { state, reward, terminal, done, hits } = env.step(a);
+        this.learn(s, a, reward, state, terminal);
+        if (hits) this.recordPillarDestroyed(hits);
+        s = state;
+        if (done) break;
+      }
+      this.completeEpisode(0);
+    }
+    this.persist = persist;
+    if (persist) this.saveProgress();
   }
 
   getPerformanceMetrics() {
-    // console.log('Performance metrics called');
     if (this.metrics.length === 0) return null;
-
-    const last10Episodes = this.metrics.slice(-10);
-    const averageReward = last10Episodes.reduce((sum, m) => sum + m.episodeReward, 0) / last10Episodes.length;
-    const averageSteps = last10Episodes.reduce((sum, m) => sum + m.episodeSteps, 0) / last10Episodes.length;
-    const averageTime = last10Episodes.reduce((sum, m) => sum + m.completionTime, 0) / last10Episodes.length;
-
+    const last = this.metrics.slice(-10);
+    const avg = (f: (m: PerformanceMetrics) => number) => last.reduce((s, m) => s + f(m), 0) / last.length;
     return {
       episodeCount: this.episodeCount,
-      averageReward,
-      averageSteps,
-      averageTime,
-      epsilon: this.epsilon
+      averageReward: avg(m => m.episodeReward),
+      averageSteps: avg(m => m.episodeSteps),
+      averagePillars: avg(m => m.pillarsDestroyed),
+      averageTime: avg(m => m.completionTime),
+      epsilon: this.epsilon,
     };
   }
 
-  private saveProgress() {
-    try {
-      const data = {
-        qTable: Array.from(this.qTable.entries()).map(([state, actions]) => [
-          state,
-          Array.from(actions.entries())
-        ]),
-        metrics: this.metrics,
-        episodeCount: this.episodeCount
-      };
-      saveToLocalStorage('qagent_progress', data);
-    } catch (error) {
-      console.error("Failed to save progress:", error);
-    }
+  reset() {
+    this.qTable.clear();
+    this.metrics = [];
+    this.episodeCount = 0;
+    this.currentEpisode = QAgent.emptyEpisode();
+    try { localStorage.removeItem(STORAGE_KEY); } catch { /* no storage */ }
   }
-  
+
+  private saveProgress() {
+    this.stepsSinceSave = 0;
+    saveToLocalStorage(STORAGE_KEY, {
+      qTable: Array.from(this.qTable.entries()),
+      metrics: this.metrics,
+      episodeCount: this.episodeCount,
+    });
+  }
 
   private loadProgress() {
-    const data = loadFromLocalStorage('qagent_progress');
-    if (data) {
-      this.qTable = new Map(
-        data.qTable.map(([state, actions]: [string, [string, number][]]) => [
-          state,
-          new Map(actions)
-        ])
-      );
-      this.metrics = data.metrics;
-      this.episodeCount = data.episodeCount;
-    }
-  }
-
-  recordPillarDestroyed() {
-    this.currentEpisode.pillarsDestroyed += 1;
+    const data = loadFromLocalStorage(STORAGE_KEY);
+    if (!data) return;
+    this.qTable = new Map(data.qTable);
+    this.metrics = data.metrics ?? [];
+    this.episodeCount = data.episodeCount ?? 0;
   }
 }

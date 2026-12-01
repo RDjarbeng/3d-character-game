@@ -5,33 +5,17 @@ import { Environment } from './components/Environment';
 import { Controls } from './components/Controls';
 import { ChevronLeft, ChevronRight, Trophy, Timer, Crown, Bot } from 'lucide-react';
 import { QAgent } from './ai/QAgent';
+import { AIStats } from './components/AIStats';
 
-function StatsPanel({ agent }: { agent: QAgent }) {
-  const metrics = agent.getPerformanceMetrics();
+const PRETRAIN_EPISODES = 400;
 
-  // console.log("Metrics:", metrics); // Debug log
-
-  if (!metrics) {
-    return (
-      <div className="stats-panel">
-        <p>No metrics available yet...</p>
-      </div>
-    );
-  }
-
-  return (
-    <div className="stats-panel">
-      <p>Episodes: {metrics.episodeCount}</p>
-      <p>Average Reward: {metrics.averageReward.toFixed(2)}</p>
-      <p>Average Steps: {metrics.averageSteps.toFixed(2)}</p>
-      <p>Average Time: {metrics.averageTime.toFixed(2)}s</p>
-      <p>Epsilon (Exploration Rate): {metrics.epsilon.toFixed(2)}</p>
-    </div>
-  );
+function createAgent() {
+  const agent = new QAgent();
+  // Fresh (or old-format) table: learn offline first so the on-screen AI isn't
+  // wandering for minutes. Takes well under a second.
+  if (agent.trainedEpisodes < PRETRAIN_EPISODES) agent.pretrain(PRETRAIN_EPISODES - agent.trainedEpisodes);
+  return agent;
 }
-
-
-
 
 function LoadingScreen() {
   return (
@@ -96,50 +80,40 @@ function App() {
   const [currentTime, setCurrentTime] = useState(0);
   const [showCharacterSelect, setShowCharacterSelect] = useState(false);
   const [isAIPlaying, setIsAIPlaying] = useState(false);
+  const [agent] = useState(createAgent);
+  const [aiMetrics, setAIMetrics] = useState(() => agent.getPerformanceMetrics());
+
+  useEffect(() => {
+    const timer = setInterval(() => setAIMetrics(agent.getPerformanceMetrics()), 500);
+    return () => clearInterval(timer);
+  }, [agent]);
   const [highScores, setHighScores] = useState<Record<number, HighScore>>(() => {
     const saved = localStorage.getItem('highScores');
     return saved ? JSON.parse(saved) : {};
   });
-  const agent = new QAgent();
 
   useEffect(() => {
-    if (destroyedPillars.length === 8 && !endTime) {
-      const finalTime = Date.now() - startTime;
-      setEndTime(finalTime);
-      setGameCompleted(true);
-  
-      // Notify the QAgent that the episode is complete
-      agent.completeEpisode(true, finalTime);
-  
-      if (!highScores[selectedCharacter] || finalTime < highScores[selectedCharacter].time) {
-        const newHighScores = {
-          ...highScores,
-          [selectedCharacter]: { time: finalTime, character: characterList[selectedCharacter].name },
-        };
-        setHighScores(newHighScores);
-        localStorage.setItem('highScores', JSON.stringify(newHighScores));
-      }
+    if (!gameCompleted) {
+      const timer = setInterval(() => {
+        setCurrentTime(Date.now() - startTime);
+      }, 100);
+      return () => clearInterval(timer);
     }
-  }, [destroyedPillars, endTime, startTime, selectedCharacter, highScores]);
-  
+  }, [startTime, gameCompleted]);
 
+  // Dedup inside the updater: several frames can report the same hit before the
+  // next render, and checking the closed-over array let duplicates through.
   const handlePillarDestroyed = useCallback((position: [number, number, number]) => {
-    console.log("Attempting to destroy pillar at:", position);
-  
-    // Check if the pillar is already in the destroyed list
-    if (!destroyedPillars.some(p =>
-      Math.abs(p[0] - position[0]) < 0.1 &&
-      Math.abs(p[2] - position[2]) < 0.1
-    )) {
-      setDestroyedPillars(prev => [...prev, position]);
-      setScore(prev => prev + 100);
-      console.log("Pillar added to destroyed list:", position);
-    } else {
-      console.warn("Pillar already destroyed:", position);
-    }
-  }, [destroyedPillars]);
-  
+    setDestroyedPillars(prev =>
+      prev.some(p => Math.abs(p[0] - position[0]) < 0.1 && Math.abs(p[2] - position[2]) < 0.1)
+        ? prev
+        : [...prev, position]
+    );
+  }, []);
 
+  useEffect(() => {
+    setScore(destroyedPillars.length * 100);
+  }, [destroyedPillars]);
 
   useEffect(() => {
     if (destroyedPillars.length === 8 && !endTime) {
@@ -272,8 +246,9 @@ function App() {
               index={selectedCharacter}
               position={[0, 0, 0]}
               onPillarDestroyed={handlePillarDestroyed}
+              destroyedPillars={destroyedPillars}
+              agent={agent}
               isAI={isAIPlaying}
-              destroyedPillars={destroyedPillars} // Pass destroyed pillars
             />
             <Environment
               destroyedPillars={destroyedPillars}
@@ -285,6 +260,8 @@ function App() {
         </Canvas>
       </ErrorBoundary>
 
+      {isAIPlaying && <AIStats metrics={aiMetrics} />}
+
       {/* Instructions */}
       <div className="absolute bottom-4 left-4 right-4 text-white text-center">
         <div className="max-w-md mx-auto bg-black/50 backdrop-blur-sm rounded-lg p-4">
@@ -295,8 +272,6 @@ function App() {
           </p>
         </div>
       </div>
-      <StatsPanel agent={agent} />
-
     </div>
   );
 }
