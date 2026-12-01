@@ -11,21 +11,23 @@ interface ExplosionParticle {
   mesh: THREE.Mesh;
 }
 
+// Shared by every particle: creating a geometry and material per particle leaked GPU memory.
+const PARTICLE_GEOMETRY = new THREE.BoxGeometry(0.1, 0.1, 0.1);
+const PARTICLE_MATERIAL = new THREE.MeshStandardMaterial({ color: '#ef4444' });
+const MAX_EXPLOSIONS = 6;
+
 function Explosion({ position, onComplete }: { position: [number, number, number], onComplete: () => void }) {
   const particles = useRef<ExplosionParticle[]>([]);
   const groupRef = useRef<THREE.Group>(null);
   const [completed, setCompleted] = useState(false);
 
-  useFrame((state, delta) => {
+  useFrame((_, delta) => {
     if (completed) return;
 
     if (particles.current.length === 0 && groupRef.current) {
       // Initialize explosion
       for (let i = 0; i < 20; i++) {
-        const mesh = new THREE.Mesh(
-          new THREE.BoxGeometry(0.1, 0.1, 0.1),
-          new THREE.MeshStandardMaterial({ color: '#ef4444' })
-        );
+        const mesh = new THREE.Mesh(PARTICLE_GEOMETRY, PARTICLE_MATERIAL);
         
         const angle = Math.random() * Math.PI * 2;
         const force = 0.1 + Math.random() * 0.2;
@@ -73,23 +75,24 @@ function Explosion({ position, onComplete }: { position: [number, number, number
 interface EnvironmentProps {
   destroyedPillars: [number, number, number][];
   onPillarDestroyed: (position: [number, number, number]) => void;
+  /** Off when the AI runs faster than real time: hundreds of explosions a second would bury the scene. */
   triggerExplosion?: boolean;
 }
 
-export function Environment({ destroyedPillars, onPillarDestroyed }: EnvironmentProps) {
+export function Environment({ destroyedPillars, triggerExplosion = true }: EnvironmentProps) {
   const [explosions, setExplosions] = useState<{ id: number; position: [number, number, number] }[]>([]);
   const nextExplosionId = useRef(0);
 
   // Watch for new destroyed pillars and create explosions
   useEffect(() => {
     const lastDestroyedPillar = destroyedPillars[destroyedPillars.length - 1];
-    if (lastDestroyedPillar) {
-      setExplosions(prev => [...prev, { 
-        id: nextExplosionId.current++, 
-        position: lastDestroyedPillar 
+    if (lastDestroyedPillar && triggerExplosion) {
+      setExplosions(prev => [...prev.slice(-(MAX_EXPLOSIONS - 1)), {
+        id: nextExplosionId.current++,
+        position: lastDestroyedPillar
       }]);
     }
-  }, [destroyedPillars]);
+  }, [destroyedPillars, triggerExplosion]);
 
   const removeExplosion = (id: number) => {
     setExplosions(prev => prev.filter(exp => exp.id !== id));

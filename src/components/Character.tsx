@@ -3,7 +3,15 @@ import { useFrame } from '@react-three/fiber';
 import { Box, Sphere } from '@react-three/drei';
 import * as THREE from 'three';
 import { QAgent } from '../ai/QAgent';
-import { PILLARS, Vec3, physicsStep, actionToVelocity, stateKey, transitionReward, pillarIndex } from '../ai/env';
+import { PillarEnv, PILLARS, Vec3, physicsStep, actionToVelocity, stateKey, rewardParts, randomStart } from '../ai/env';
+import { telemetry, recordTick } from '../ai/telemetry';
+
+const TICK = 1 / 60; // physics runs at a fixed 60 Hz whatever the screen refresh rate
+const MAX_TICKS_PER_FRAME = 5;
+/** Live AI episodes that haven't cleared the board by now are cut off and restarted. */
+export const LIVE_MAX_STEPS = 1500;
+/** Offline episodes each character's agent gets before it first appears. */
+export const PRETRAIN_EPISODES = 400;
 
 const characters = [
   {
@@ -46,28 +54,38 @@ interface CharacterProps {
   index: number;
   position: Vec3;
   onPillarDestroyed: (position: Vec3) => void;
-  destroyedPillars: Vec3[];
+  /** AI finished an episode (cleared or cut off); the board has been reset. */
+  onEpisodeEnd: (cleared: boolean) => void;
+  /** Changes whenever App starts a fresh board. */
+  boardId: number;
   agent: QAgent;
   isAI?: boolean;
+  /** Physics ticks per 60 Hz tick while the AI drives (1 = real time). */
+  simSpeed?: number;
 }
 
-export function Character({ index, position: initialPosition, onPillarDestroyed, destroyedPillars, agent, isAI = false }: CharacterProps) {
+export function Character({ index, position: initialPosition, onPillarDestroyed, onEpisodeEnd, boardId, agent, isAI = false, simSpeed = 1 }: CharacterProps) {
   const groupRef = useRef<THREE.Group | THREE.Mesh>();
   const positionRef = useRef<Vec3>([...initialPosition]);
   const velocityRef = useRef<Vec3>([0, 0, 0]);
   const rotationRef = useRef(0);
+  const accRef = useRef(0);
   const SelectedCharacter = characters[index].Component;
   const characterRadius = characters[index].radius;
   const characterSpeed = characters[index].speed;
-  // Pillars still standing, tracked here so a hit counts on the same frame
-  // (App's state only catches up on the next render).
+  // Pillars still standing. This ref is the source of truth; App only mirrors it for display.
   const remainingRef = useRef<number[]>(PILLARS.map((_, i) => i));
-  const episodeStartRef = useRef(Date.now());
 
+  // Fresh board: all pillars back, new episode bookkeeping.
   useEffect(() => {
-    const destroyed = new Set(destroyedPillars.map(pillarIndex));
-    remainingRef.current = remainingRef.current.filter(i => !destroyed.has(i));
-  }, [destroyedPillars]);
+    telemetry.action = null;
+    telemetry.parts = null;
+    remainingRef.current = PILLARS.map((_, i) => i);
+    velocityRef.current = [0, 0, 0];
+    telemetry.trail = [];
+    telemetry.episodeSteps = 0;
+    agent.beginEpisode();
+  }, [boardId, agent]);
 
   useEffect(() => {
     if (groupRef.current) {
@@ -80,10 +98,7 @@ export function Character({ index, position: initialPosition, onPillarDestroyed,
   useEffect(() => {
     // Stop any leftover motion when switching between AI and keyboard control.
     velocityRef.current = [0, 0, 0];
-    if (isAI) {
-      episodeStartRef.current = Date.now();
-      return;
-    }
+    if (isAI) return;
 
     const handleKeyDown = (event: KeyboardEvent) => {
       switch (event.key) {
@@ -128,13 +143,12 @@ export function Character({ index, position: initialPosition, onPillarDestroyed,
     };
   }, [index, characterSpeed, isAI]);
 
-  useFrame(() => {
-    if (!groupRef.current) return;
+  /** One fixed physics tick. The AI observes, acts and learns from the real transition. */
+  const tick = () => {
     const pos = positionRef.current;
     const remaining = remainingRef.current;
     const aiActive = isAI && remaining.length > 0;
 
-    // AI: observe state, act. Learning happens after the move, on the real transition.
     const state = aiActive ? stateKey(pos, remaining) : '';
     const action = aiActive ? agent.chooseAction(state) : null;
     if (action) {
@@ -148,20 +162,47 @@ export function Character({ index, position: initialPosition, onPillarDestroyed,
     const nextRemaining = remaining.filter(i => !hits.includes(i));
     for (const i of hits) onPillarDestroyed(PILLARS[i]);
 
+    remainingRef.current = nextRemaining;
+    positionRef.current = next;
+
     if (action) {
-      const reward = transitionReward(pos, remaining, next, nextRemaining, hits.length);
+      const parts = rewardParts(pos, remaining, next, nextRemaining, hits.length);
       const terminal = nextRemaining.length === 0;
-      agent.learn(state, action, reward, stateKey(next, nextRemaining), terminal);
+      agent.learn(state, action, parts.total, stateKey(next, nextRemaining), terminal);
       if (hits.length) agent.recordPillarDestroyed(hits.length);
-      if (terminal) {
-        agent.completeEpisode(Date.now() - episodeStartRef.current);
+      telemetry.action = action;
+      telemetry.parts = parts;
+      telemetry.episodeSteps++;
+
+      const truncated = !terminal && telemetry.episodeSteps >= LIVE_MAX_STEPS;
+      if (terminal || truncated) {
+        agent.completeEpisode(terminal, 'live');
+        // Loop: new episode from a random free cell so the agent keeps learning on screen.
+        remainingRef.current = PILLARS.map((_, i) => i);
+        positionRef.current = randomStart(Math.random, characterRadius);
         velocityRef.current = [0, 0, 0];
+        telemetry.trail = [];
+        telemetry.episodeSteps = 0;
+        onEpisodeEnd(terminal);
       }
     }
 
-    remainingRef.current = nextRemaining;
-    positionRef.current = next;
-    groupRef.current.position.set(...next);
+    telemetry.remaining = remainingRef.current;
+    telemetry.radius = characterRadius;
+    recordTick(positionRef.current);
+  };
+
+  useFrame((_, delta) => {
+    if (!groupRef.current) return;
+    // Fixed timestep: same game speed (and fair best times) on 60, 120 and 144 Hz screens.
+    accRef.current = Math.min(accRef.current + delta, TICK * MAX_TICKS_PER_FRAME);
+    const perTick = isAI ? simSpeed : 1;
+    while (accRef.current >= TICK) {
+      accRef.current -= TICK;
+      for (let k = 0; k < perTick; k++) tick();
+    }
+
+    groupRef.current.position.set(...positionRef.current);
 
     if (index === 1) {
       const rollSpeed = 2;
@@ -190,3 +231,8 @@ export function Character({ index, position: initialPosition, onPillarDestroyed,
 }
 
 export const characterList = characters;
+
+/** Environment matching a character's body: training uses the same hitbox it plays with. */
+export function characterEnv(index: number) {
+  return new PillarEnv({ radius: characters[index].radius, speed: characters[index].speed, randomStart: true });
+}
