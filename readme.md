@@ -42,7 +42,7 @@ For updates and progress on this project, follow me on [X (formerly Twitter)](ht
 
 ## Acknowledgements
 
-This project was made with [bolt.new](https://bolt.new).
+The initial project implementation was made with [bolt.new](https://bolt.new). It has been modified with gemini (antigravity-google) and Claude (anthropic) since then
 Developer: <a href="https://rdjarbeng.com">Richard Djarbeng</a>
 
 ---
