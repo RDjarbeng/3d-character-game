@@ -10,6 +10,25 @@ import { telemetry, recordTick } from '../ai/telemetry';
 const ROLL_AXIS = new THREE.Vector3();
 const ROLL_Q = new THREE.Quaternion();
 
+/**
+ * The Alien is a lumpy ball: its eye (radius 0.2, centre 0.57 from the body's
+ * centre) sticks out 0.17 past the 0.6 body. When the lump comes round to the
+ * bottom it pushes the body up, and gravity brings it back down. Rolling
+ * forward or back the eye stays on the side and the ride is smooth; rolling
+ * sideways it gallops, lifting up to 0.17 about 8 times a second. Visual only:
+ * the hitbox and the AI's grid are unchanged.
+ */
+const ALIEN_BODY_R = 0.6;
+const ALIEN_EYE = new THREE.Vector3(0.4, 0.4, 0);
+const ALIEN_EYE_R = 0.2;
+const ALIEN_GRAVITY = 20;
+const EYE_WORLD = new THREE.Vector3();
+
+/** Height of the body's centre when its lowest point (body or lump) rests on the floor. */
+function alienSupport(q: THREE.Quaternion): number {
+  return Math.max(ALIEN_BODY_R, ALIEN_EYE_R - EYE_WORLD.copy(ALIEN_EYE).applyQuaternion(q).y);
+}
+
 const TICK = 1 / 60; // physics runs at a fixed 60 Hz whatever the screen refresh rate
 const MAX_TICKS_PER_FRAME = 5;
 /** Live AI episodes that haven't cleared the board by now are cut off and restarted. */
@@ -42,7 +61,7 @@ const characters = [
   {
     name: 'Rolling Alien',
     // Pivot at the sphere's centre (0.6 up): rolling about the floor point swung it through the platform.
-    // The eye is there so the roll is visible.
+    // The eye is a lump that sticks out past the body; see ALIEN_* below for how it lifts the Alien.
     Component: ({ position, rollRef }: { position: [number, number, number], rotation: number, rollRef?: React.Ref<THREE.Group> }) => (
       <group position={[position[0], position[1] + 0.6, position[2]]}>
         <group ref={rollRef}>
@@ -81,6 +100,7 @@ export function Character({ index, position: initialPosition, onPillarDestroyed,
   const rotationRef = useRef(0);
   const accRef = useRef(0);
   const rollRef = useRef<THREE.Group>(null);
+  const hopRef = useRef({ y: 0.6, vy: 0 });
   const SelectedCharacter = characters[index].Component;
   const characterRadius = characters[index].radius;
   const characterSpeed = characters[index].speed;
@@ -105,6 +125,8 @@ export function Character({ index, position: initialPosition, onPillarDestroyed,
       groupRef.current.rotation.z = 0;
     }
     rollRef.current?.quaternion.identity();
+    rollRef.current?.position.set(0, 0, 0);
+    hopRef.current = { y: ALIEN_BODY_R, vy: 0 };
   }, [index]);
 
   useEffect(() => {
@@ -232,6 +254,21 @@ export function Character({ index, position: initialPosition, onPillarDestroyed,
     }
 
     groupRef.current.position.set(...positionRef.current);
+
+    if (index === 1 && rollRef.current) {
+      // The lump can only push the body up (contact); between pushes the body falls.
+      const support = alienSupport(rollRef.current.quaternion);
+      const hop = hopRef.current;
+      if (support >= hop.y) {
+        hop.y = support;
+        hop.vy = 0;
+      } else {
+        hop.vy -= ALIEN_GRAVITY * Math.min(delta, 0.05);
+        hop.y = Math.max(support, hop.y + hop.vy * Math.min(delta, 0.05));
+        if (hop.y === support) hop.vy = 0;
+      }
+      rollRef.current.position.y = hop.y - ALIEN_BODY_R;
+    }
 
     if (index === 0) {
       const currentRotation = groupRef.current.rotation.y;
