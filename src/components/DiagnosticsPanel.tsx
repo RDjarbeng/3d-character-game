@@ -1,6 +1,6 @@
 import { useState, type ReactNode } from 'react';
 import { QAgent } from '../ai/QAgent';
-import { ACTIONS, BINS, PILLARS, nearest, stateKey } from '../ai/env';
+import { ACTIONS, BINS, PILLARS, StateRep, encodeState, nearest } from '../ai/env';
 import { telemetry } from '../ai/telemetry';
 import { INK, SERIES, valueColor } from './viz';
 import { useTick } from './useTick';
@@ -12,6 +12,13 @@ const NEXT_VALUE: Record<QAgent['algorithm'], string> = {
   sarsa: "Q(s',a'), a' sampled",
   'expected-sarsa': "Σ π(a'|s') Q(s',a')",
 };
+
+const STATE_NAMES: Record<StateRep, string> = {
+  relative: 'where the nearest pillar is (25)',
+  'cell-target': 'cell + nearest pillar',
+  absolute: 'cell + pillars left',
+};
+const STATE_COUNTS: Record<StateRep, string> = { relative: '24', 'cell-target': '2,312', absolute: '73,984' };
 
 const f = (x: number, d = 2) => (Number.isFinite(x) ? x.toFixed(d) : '–');
 
@@ -111,7 +118,7 @@ export function DiagnosticsPanel({ agent, characterName }: { agent: QAgent; char
   useTick(100);
   const [pinned, setPinned] = useState<string | null>(null);
   // What the agent would observe right now, whoever is driving.
-  const current = telemetry.remaining.length ? stateKey(telemetry.pos, telemetry.remaining) : '';
+  const current = telemetry.remaining.length ? encodeState(agent.stateRep, telemetry.pos, telemetry.remaining) : '';
   const inspect = pinned ?? current;
   const q = agent.peekQ(inspect);
   const pi = agent.policy(inspect);
@@ -137,13 +144,14 @@ export function DiagnosticsPanel({ agent, characterName }: { agent: QAgent; char
           hint={`Linear decay ${agent.epsilonStart} → ${agent.epsilonMin} over ${agent.epsilonDecayEpisodes} episodes`}
         />
         <Row label="episodes · updates" value={`${agent.trainedEpisodes} · ${agent.totalUpdates.toLocaleString()}`} />
-        <Row label="states in table" value={`${agent.tableSize} / 24`} />
+        <Row label="state" value={STATE_NAMES[agent.stateRep]} />
+        <Row label="states in table" value={`${agent.tableSize.toLocaleString()} / ${STATE_COUNTS[agent.stateRep]}`} />
       </Section>
 
       <Section title={pinned ? `Inspecting state (${inspect}), pinned` : 'Current state'}>
         {!pinned && (
           <>
-            <Row label="s (dx, dz bins)" value={current || '–'} />
+            <Row label={agent.stateRep === 'relative' ? 's (dx, dz bins)' : 's'} value={current || '–'} />
             <Row
               label="nearest pillar"
               value={near.idx >= 0 ? `#${near.idx} at (${f(PILLARS[near.idx][0], 1)}, ${f(PILLARS[near.idx][2], 1)}), d = ${f(near.dist)}` : '–'}
@@ -207,7 +215,13 @@ export function DiagnosticsPanel({ agent, characterName }: { agent: QAgent; char
       </Section>
 
       <Section title="Policy over the whole state space">
-        <PolicyMap agent={agent} current={current} selected={pinned} onSelect={setPinned} />
+        {agent.stateRep === 'relative' ? (
+          <PolicyMap agent={agent} current={current} selected={pinned} onSelect={setPinned} />
+        ) : (
+          <p className="text-gray-400">
+            This level's agent sees its exact cell, so it has too many states for a 5 x 5 map. Its policy is painted on the floor instead.
+          </p>
+        )}
       </Section>
 
       <p className="text-gray-500 mt-2">The floor shows the same policy in world space: tile shade = V, cone = greedy move, line = recent path.</p>

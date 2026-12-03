@@ -3,7 +3,7 @@ import { useFrame } from '@react-three/fiber';
 import { Line } from '@react-three/drei';
 import * as THREE from 'three';
 import { QAgent } from '../ai/QAgent';
-import { ACTIONS, GRID, SPEED, Vec3, stateKey } from '../ai/env';
+import { ACTIONS, GRID, SPEED, TileMap, Vec3, encodeState, tileAt } from '../ai/env';
 import { telemetry } from '../ai/telemetry';
 import { SERIES, valueColor } from './viz';
 
@@ -16,7 +16,7 @@ const YAW: Record<string, number> = { down: 0, up: Math.PI, right: Math.PI / 2, 
  * cell, the state the agent would see there (given the pillars still standing),
  * shaded by V(s) = max_a Q(s,a), with a cone for the greedy action.
  */
-export function ValueOverlay({ agent }: { agent: QAgent }) {
+export function ValueOverlay({ agent, map }: { agent: QAgent; map?: TileMap }) {
   const tiles = useRef<THREE.InstancedMesh>(null);
   const cones = useRef<THREE.InstancedMesh>(null);
   const frame = useRef(0);
@@ -28,14 +28,16 @@ export function ValueOverlay({ agent }: { agent: QAgent }) {
   useFrame(() => {
     if (frame.current++ % 6 !== 0 || !tiles.current || !cones.current) return;
     const remaining = telemetry.remaining.length ? telemetry.remaining : [];
-    const states = CELLS.map(c => stateKey(c, remaining));
+    const states = CELLS.map(c => encodeState(agent.stateRep, c, remaining));
+    const pit = CELLS.map(c => tileAt(map, c) === 'pit');
     const vals = states.map(s => Math.max(...agent.peekQ(s)));
-    const lo = Math.min(...vals);
-    const hi = Math.max(...vals);
+    const live = vals.filter((_, i) => !pit[i]);
+    const lo = Math.min(...live);
+    const hi = Math.max(...live);
     CELLS.forEach((c, i) => {
       tmp.position.set(c[0], 0.02, c[2]);
       tmp.rotation.set(-Math.PI / 2, 0, 0);
-      tmp.scale.set(1, 1, 1);
+      tmp.scale.setScalar(pit[i] ? 0 : 1);
       tmp.updateMatrix();
       tiles.current!.setMatrixAt(i, tmp.matrix);
       color.set(valueColor(hi > lo ? (vals[i] - lo) / (hi - lo) : 0.5));
@@ -46,7 +48,7 @@ export function ValueOverlay({ agent }: { agent: QAgent }) {
       const a = ACTIONS[q.indexOf(Math.max(...q))];
       tmp.position.set(c[0], 0.08, c[2]);
       tmp.rotation.set(Math.PI / 2, YAW[a], 0, 'YXZ');
-      tmp.scale.setScalar(seen && states[i] !== 'done' ? 1 : 0);
+      tmp.scale.setScalar(seen && !pit[i] && states[i] !== 'done' ? 1 : 0);
       tmp.updateMatrix();
       cones.current!.setMatrixAt(i, tmp.matrix);
     });

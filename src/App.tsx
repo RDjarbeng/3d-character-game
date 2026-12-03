@@ -1,6 +1,6 @@
 import React, { Suspense, useState, useEffect, useCallback } from 'react';
 import { Canvas } from '@react-three/fiber';
-import { Character, characterList, characterEnv, PRETRAIN_EPISODES } from './components/Character';
+import { Character, characterList, Driver } from './components/Character';
 import { Environment } from './components/Environment';
 import { Controls } from './components/Controls';
 import { ChevronLeft, ChevronRight, Trophy, Timer, Crown, Bot, FlaskConical, Activity } from 'lucide-react';
@@ -9,25 +9,32 @@ import { LivePanel } from './components/LivePanel';
 import { DiagnosticsPanel } from './components/DiagnosticsPanel';
 import { ValueOverlay } from './components/ValueOverlay';
 import { TrainingLab } from './components/TrainingLab';
+import { LEVELS, LevelId, getLevel } from './ai/levels';
+import { LEVEL_SETUP, createGameAgent, gameEnv, pretrainInFrames } from './ai/gameAgents';
 
 /**
- * One agent per character. They used to share one table trained with the Robot's
- * hitbox, so the Alien (smaller hitbox) got stuck one step short of pillars.
+ * One agent per character and level, created when first needed. Characters
+ * train with their own hitbox (a shared Robot-hitbox table left the Alien stuck
+ * one step short of pillars), and each level has its own floor to learn.
  */
-function createAgent(index: number) {
-  const agent = new QAgent({ storageKey: `qagent_v3_char${index}` });
-  // Fresh table: learn offline first so the on-screen AI isn't wandering for
-  // minutes. Takes well under a second.
-  if (agent.trainedEpisodes < PRETRAIN_EPISODES) agent.pretrain(PRETRAIN_EPISODES - agent.trainedEpisodes, characterEnv(index));
-  return agent;
-}
-
-function createAgents() {
-  try { localStorage.removeItem('qagent_progress_v2'); } catch { /* no storage */ }
-  return characterList.map((_, i) => createAgent(i));
+function useGameAgents() {
+  const [cache] = useState(() => {
+    try { localStorage.removeItem('qagent_progress_v2'); } catch { /* no storage */ }
+    return new Map<string, QAgent>();
+  });
+  return useCallback((character: number, level: LevelId) => {
+    const key = `${character}:${level}`;
+    let a = cache.get(key);
+    if (!a) {
+      a = createGameAgent(character, level);
+      cache.set(key, a);
+    }
+    return { agent: a, all: [...cache.values()] };
+  }, [cache]);
 }
 
 // v2: the game now runs at 12 steps a second instead of 60, so older times don't compare.
+// Keys are "level:character".
 const HIGH_SCORES_KEY = 'highScores_v2';
 
 function ErrorFallback() {
@@ -86,14 +93,21 @@ function App() {
   const [currentTime, setCurrentTime] = useState(0);
   const [showCharacterSelect, setShowCharacterSelect] = useState(false);
   const [isAIPlaying, setIsAIPlaying] = useState(false);
-  const [agents] = useState(createAgents);
-  const agent: QAgent = agents[selectedCharacter];
+  const [levelId, setLevelId] = useState<LevelId>('open');
+  const level = getLevel(levelId);
+  const [driver, setDriver] = useState<Driver>('rl');
+  const getAgent = useGameAgents();
+  const { agent, all: agents } = getAgent(selectedCharacter, levelId);
+  const body = characterList[selectedCharacter];
+  const [training, setTraining] = useState<{ done: number; total: number } | null>(null);
+  const [trainToken, setTrainToken] = useState(0);
   const [boardId, setBoardId] = useState(0);
   const [simSpeed, setSimSpeed] = useState(1);
   const [diagnostics, setDiagnostics] = useState(false);
   const [labOpen, setLabOpen] = useState(false);
   const [liveEpisodes, setLiveEpisodes] = useState({ total: 0, cleared: 0 });
-  const [highScores, setHighScores] = useState<Record<number, HighScore>>(() => {
+  const scoreKey = `${levelId}:${selectedCharacter}`;
+  const [highScores, setHighScores] = useState<Record<string, HighScore>>(() => {
     const saved = localStorage.getItem(HIGH_SCORES_KEY);
     return saved ? JSON.parse(saved) : {};
   });
@@ -112,6 +126,26 @@ function App() {
     setDestroyedPillars([]);
     setLiveEpisodes(e => ({ total: e.total + 1, cleared: e.cleared + (cleared ? 1 : 0) }));
   }, []);
+
+  // An untrained agent practises on a headless copy of its level, a few episodes
+  // per frame, before (and while) it plays. trainToken restarts this after "Retrain".
+  useEffect(() => {
+    const target = LEVEL_SETUP[levelId].pretrain;
+    if (agent.trainedEpisodes >= target) {
+      setTraining(null);
+      return;
+    }
+    setTraining({ done: agent.trainedEpisodes, total: target });
+    const cancel = pretrainInFrames(agent, gameEnv(body, levelId), target, done =>
+      setTraining(done >= target ? null : { done, total: target })
+    );
+    return cancel;
+  }, [agent, body, levelId, trainToken]);
+
+  const retrain = useCallback(() => {
+    agent.reset();
+    setTrainToken(t => t + 1);
+  }, [agent]);
 
   // Saves are throttled while playing, so write the latest tables when the page closes.
   useEffect(() => {
@@ -160,10 +194,10 @@ function App() {
       setEndTime(finalTime);
       setGameCompleted(true);
 
-      if (!highScores[selectedCharacter] || finalTime < highScores[selectedCharacter].time) {
+      if (!highScores[scoreKey] || finalTime < highScores[scoreKey].time) {
         const newHighScores = {
           ...highScores,
-          [selectedCharacter]: {
+          [scoreKey]: {
             time: finalTime,
             character: characterList[selectedCharacter].name
           }
@@ -172,7 +206,7 @@ function App() {
         localStorage.setItem(HIGH_SCORES_KEY, JSON.stringify(newHighScores));
       }
     }
-  }, [destroyedPillars, endTime, startTime, selectedCharacter, highScores, isAIPlaying]);
+  }, [destroyedPillars, endTime, startTime, selectedCharacter, highScores, isAIPlaying, scoreKey]);
 
   const displayTime = endTime || currentTime;
 
@@ -185,6 +219,26 @@ function App() {
 
   return (
     <div className="w-full h-screen bg-gradient-to-b from-gray-900 to-gray-800">
+      {/* Level picker */}
+      <div className={`absolute ${showCharacterSelect ? 'top-28' : 'top-4'} left-1/2 -translate-x-1/2 z-20 flex items-center gap-1 bg-black/50 backdrop-blur-sm rounded-full p-1 text-xs text-white`} role="radiogroup" aria-label="Level">
+        {LEVELS.map(l => (
+          <button
+            key={l.id}
+            role="radio"
+            aria-checked={l.id === levelId}
+            title={l.blurb}
+            onClick={() => {
+              if (l.id === levelId) return;
+              setLevelId(l.id);
+              resetBoard();
+            }}
+            className={`px-3 py-1 rounded-full ${l.id === levelId ? 'bg-white text-black' : 'hover:bg-white/10'}`}
+          >
+            {l.name}
+          </button>
+        ))}
+      </div>
+
       {/* Character Selection UI */}
       <div
         className={`absolute top-0 left-0 right-0 z-10 p-4 transition-transform duration-300 ${
@@ -275,10 +329,10 @@ function App() {
                 <Timer className="w-5 h-5" />
                 <p className="text-xl font-mono">{formatTime(displayTime)}</p>
               </div>
-              {highScores[selectedCharacter] && (
+              {highScores[scoreKey] && (
                 <div className="flex items-center gap-2 mt-1 text-yellow-400">
                   <Crown className="w-4 h-4" />
-                  <p className="text-sm">Best: {formatTime(highScores[selectedCharacter].time)}</p>
+                  <p className="text-sm">Best: {formatTime(highScores[scoreKey].time)}</p>
                 </div>
               )}
             </div>
@@ -294,7 +348,7 @@ function App() {
             <h2 className="text-3xl font-bold mb-4">Victory!</h2>
             <p className="text-xl mb-2">Final Score: {score}</p>
             <p className="text-xl mb-4">Time: {formatTime(endTime!)}</p>
-            {highScores[selectedCharacter] && endTime === highScores[selectedCharacter].time && (
+            {highScores[scoreKey] && endTime === highScores[scoreKey].time && (
               <p className="text-yellow-400 mb-4">New Record! 🎉</p>
             )}
             <button
@@ -320,9 +374,13 @@ function App() {
               agent={agent}
               isAI={isAIPlaying}
               simSpeed={simSpeed}
+              levelId={levelId}
+              map={level.map}
+              driver={driver}
             />
-            {diagnostics && <ValueOverlay agent={agent} />}
+            {diagnostics && <ValueOverlay agent={agent} map={level.map} />}
             <Environment
+              map={level.map}
               destroyedPillars={destroyedPillars}
               onPillarDestroyed={handlePillarDestroyed}
               triggerExplosion={!(isAIPlaying && simSpeed > 1)}
@@ -335,10 +393,18 @@ function App() {
       {(isAIPlaying || diagnostics) && (
         <LivePanel
           agent={agent}
-          characterIndex={selectedCharacter}
+          characterName={body.name}
+          levelName={level.name}
           simSpeed={simSpeed}
           onSimSpeed={setSimSpeed}
           isAI={isAIPlaying}
+          driver={driver}
+          onDriver={d => {
+            setDriver(d);
+            setLiveEpisodes({ total: 0, cleared: 0 });
+          }}
+          training={training}
+          onRetrain={retrain}
         />
       )}
       {diagnostics && <DiagnosticsPanel agent={agent} characterName={characterList[selectedCharacter].name} />}

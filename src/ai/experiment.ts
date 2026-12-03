@@ -1,8 +1,16 @@
 // Seeded multi-run experiments. Pure TypeScript: the browser runs it in a Web Worker,
 // and `npm run experiment` runs the same code in Node, so the numbers match.
 import { Algorithm, QAgent } from './QAgent';
-import { PillarEnv, Shaping, StateRep, Vec3, randomStart } from './env';
+import { Action, PillarEnv, Shaping, StateRep, TileMap, Vec3, randomStart } from './env';
 import { mulberry32 } from './rng';
+import { LevelId, getLevel } from './levels';
+import { plannerFor, scriptedAction } from './baselines';
+
+/**
+ * Who plays: the learning agent, or one of the two hand-made players in
+ * baselines.ts (they don't learn, so their curves are flat).
+ */
+export type Player = 'learner' | 'script' | 'planner';
 
 export interface VariantConfig {
   label: string;
@@ -16,6 +24,11 @@ export interface VariantConfig {
   randomStart: boolean;
   alpha?: number;
   gamma?: number;
+  /** Episodes over which exploration falls from 100% to 2% (default 300). */
+  epsilonDecay?: number;
+  /** Floor layout (default: open floor). */
+  level?: LevelId;
+  player?: Player;
 }
 
 export interface ExperimentSpec {
@@ -45,6 +58,48 @@ const BASE: VariantConfig = {
 };
 
 const v = (label: string, over: Partial<VariantConfig>): VariantConfig => ({ ...BASE, ...over, label });
+
+/** The same three learners against the two hand-made players, on one level. */
+function whyLearn(level: LevelId, title: string, question: string, reading: string): ExperimentSpec {
+  const on = { level, epsilonDecay: 1000 };
+  return {
+    id: `why-${level}`,
+    title,
+    question,
+    reading,
+    variants: [
+      v('Script: walk to the nearest pillar', { ...on, player: 'script' }),
+      v('Planner: told the rules', { ...on, player: 'planner' }),
+      v('Q-learning, 25 states (sees no floor)', { ...on, stateRep: 'relative' }),
+      v('Q-learning, cell + target', { ...on, stateRep: 'cell-target' }),
+      v('Q-learning, cell + pillars left', { ...on, stateRep: 'absolute' }),
+    ],
+    episodes: 2000,
+    seeds: 5,
+    evalEvery: 100,
+  };
+}
+
+const WHY: ExperimentSpec[] = [
+  whyLearn(
+    'open',
+    'Script vs learning: Open floor',
+    'A hand-written script that walks to the nearest pillar against an agent that learns. On the open floor nothing is hidden.',
+    'With nothing hidden in the level, the script clears every start without any training, and the learners only match it after practice. Learning earns nothing here. The planner is a few steps faster because it also picks the best order of pillars.'
+  ),
+  whyLearn(
+    'mud',
+    'Script vs learning: Mud',
+    'Mud covers the straight roads out of the middle. Nobody tells the players; a move that starts in mud fails two times in three.',
+    'The script still clears every start, but it walks through the mud every time. The learners never see the rule either, yet the cell + target learner finds the dry routes and gets close to the planner, which was given the rules. The full-state learner is too slow to learn the routes separately for every set of pillars left, so it stays level with the script.'
+  ),
+  whyLearn(
+    'moat',
+    'Script vs learning: Moat',
+    'A ring of pits around the middle with two narrow bridges. Fall in and you start again from the middle. No pillar lines up with a bridge.',
+    'The script walks straight at the nearest pillar, falls in, respawns and does it again, so it almost never finishes. To succeed you have to walk away from the pillar first, to a bridge. The full-state learner learns this from falling and reaches the planner. The 25-state learner cannot see the floor, and the cell + target learner mixes up situations with different pillars left, so both stay unreliable. Learning only helps when the agent can perceive what matters.'
+  ),
+];
 
 export const PRESETS: ExperimentSpec[] = [
   {
@@ -111,6 +166,7 @@ export const PRESETS: ExperimentSpec[] = [
     seeds: 5,
     evalEvery: 40,
   },
+  ...WHY,
 ];
 
 export interface EvalPoint {
@@ -127,19 +183,43 @@ export interface EvalPoint {
   statesSeen: number;
 }
 
-export function evalStarts(radius: number): Vec3[] {
+export function evalStarts(radius: number, map?: TileMap): Vec3[] {
   const rng = mulberry32(12345);
-  return Array.from({ length: EVAL_STARTS }, () => randomStart(rng, radius));
+  return Array.from({ length: EVAL_STARTS }, () => randomStart(rng, radius, map));
 }
 
-export function evaluate(agent: QAgent, cfg: VariantConfig, starts = evalStarts(cfg.evalRadius)) {
-  const env = new PillarEnv({ radius: cfg.evalRadius, stateRep: cfg.stateRep, shaping: cfg.shaping, maxSteps: EVAL_MAX_STEPS });
+function levelMap(cfg: VariantConfig): TileMap | undefined {
+  return getLevel(cfg.level ?? 'open').map;
+}
+
+/** The action each kind of player takes in the current state (exploration off). */
+function chooser(agent: QAgent, cfg: VariantConfig): (s: string, env: PillarEnv) => Action {
+  const player = cfg.player ?? 'learner';
+  if (player === 'script') return (_, env) => scriptedAction(env.pos, env.remaining);
+  if (player === 'planner') {
+    const planner = plannerFor(cfg.evalRadius, cfg.level ?? 'open', levelMap(cfg));
+    return (_, env) => planner.action(env.pos, env.remaining);
+  }
+  return s => agent.chooseAction(s, false);
+}
+
+export function evaluate(agent: QAgent, cfg: VariantConfig, starts = evalStarts(cfg.evalRadius, levelMap(cfg))) {
+  // Seeded, so mud gives every player the same luck.
+  const env = new PillarEnv({
+    radius: cfg.evalRadius,
+    stateRep: cfg.stateRep,
+    shaping: cfg.shaping,
+    maxSteps: EVAL_MAX_STEPS,
+    map: levelMap(cfg),
+    rng: mulberry32(777),
+  });
+  const act = chooser(agent, cfg);
   let cleared = 0;
   let steps = 0;
   for (const start of starts) {
     let s = env.reset(start);
     for (;;) {
-      const r = env.step(agent.chooseAction(s, false));
+      const r = env.step(act(s, env));
       s = r.state;
       if (r.done) {
         if (r.terminal) cleared++;
@@ -158,16 +238,25 @@ interface Run {
   agent: QAgent;
   env: PillarEnv;
   starts: Vec3[];
+  /** Training episodes so far (hand-made players don't train; this just moves them along the x-axis). */
+  episodes: number;
 }
 
 function makeRuns(spec: ExperimentSpec): Run[] {
   const runs: Run[] = [];
   spec.variants.forEach((cfg, variant) => {
-    const starts = evalStarts(cfg.evalRadius);
+    const starts = evalStarts(cfg.evalRadius, levelMap(cfg));
     for (let seed = 0; seed < spec.seeds; seed++) {
       // Common random numbers: seed k uses the same env stream in every variant.
       const gamma = cfg.gamma ?? 0.9;
-      const agent = new QAgent({ persist: false, algorithm: cfg.algorithm, alpha: cfg.alpha, gamma, rng: mulberry32(1000 + seed) });
+      const agent = new QAgent({
+        persist: false,
+        algorithm: cfg.algorithm,
+        alpha: cfg.alpha,
+        gamma,
+        epsilonDecayEpisodes: cfg.epsilonDecay,
+        rng: mulberry32(1000 + seed),
+      });
       const env = new PillarEnv({
         radius: cfg.trainRadius,
         shaping: cfg.shaping,
@@ -175,8 +264,9 @@ function makeRuns(spec: ExperimentSpec): Run[] {
         stateRep: cfg.stateRep,
         randomStart: cfg.randomStart,
         rng: mulberry32(2000 + seed),
+        map: levelMap(cfg),
       });
-      runs.push({ variant, seed, cfg, agent, env, starts });
+      runs.push({ variant, seed, cfg, agent, env, starts, episodes: 0 });
     }
   });
   return runs;
@@ -187,7 +277,7 @@ function point(run: Run, trainReturn: number, trainSteps: number): EvalPoint {
   return {
     variant: run.variant,
     seed: run.seed,
-    episode: run.agent.trainedEpisodes,
+    episode: run.episodes,
     successRate,
     evalSteps,
     trainReturn,
@@ -207,6 +297,11 @@ export function* runExperiment(spec: ExperimentSpec): Generator<EvalPoint[]> {
     const n = Math.min(spec.evalEvery, spec.episodes - done);
     const batch: EvalPoint[] = [];
     for (const run of runs) {
+      run.episodes += n;
+      if ((run.cfg.player ?? 'learner') !== 'learner') {
+        batch.push(point(run, NaN, NaN));
+        continue;
+      }
       run.agent.pretrain(n, run.env);
       const recent = run.agent.history.slice(-n);
       const mean = (f: (e: (typeof recent)[number]) => number) => recent.reduce((s, e) => s + f(e), 0) / recent.length;

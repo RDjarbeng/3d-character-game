@@ -1,44 +1,34 @@
-import { useEffect, useRef, useState } from 'react';
 import { CartesianGrid, Legend, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import { QAgent } from '../ai/QAgent';
-import { characterEnv, characterList, PRETRAIN_EPISODES } from './Character';
+import type { Driver } from './Character';
 import { SERIES, INK, axisProps, tooltipProps, downloadFile } from './viz';
 import { useTick } from './useTick';
 
 const WINDOW = 20;
 
+const DRIVERS: { id: Driver; label: string; title: string }[] = [
+  { id: 'rl', label: 'Q-learning', title: 'The learning agent: never told what the floor does, learns from playing' },
+  { id: 'script', label: 'Script', title: 'Hand-written: walk along the longer gap toward the nearest pillar. No learning, knows nothing about the floor' },
+  { id: 'planner', label: 'Planner', title: "Given the level's true rules and solved exactly (value iteration). The upper bound" },
+];
+
 interface Props {
   agent: QAgent;
-  characterIndex: number;
+  characterName: string;
+  levelName: string;
   simSpeed: number;
   onSimSpeed: (s: number) => void;
   isAI: boolean;
+  driver: Driver;
+  onDriver: (d: Driver) => void;
+  /** Background pretraining in progress, if any. */
+  training: { done: number; total: number } | null;
+  onRetrain: () => void;
 }
 
 /** Learning curve of the in-game agent: offline pretraining, then the episodes it plays on screen. */
-export function LivePanel({ agent, characterIndex, simSpeed, onSimSpeed, isAI }: Props) {
+export function LivePanel({ agent, characterName, levelName, simSpeed, onSimSpeed, isAI, driver, onDriver, training, onRetrain }: Props) {
   useTick(500);
-  const [retraining, setRetraining] = useState(false);
-  const raf = useRef(0);
-
-  useEffect(() => () => cancelAnimationFrame(raf.current), []);
-  useEffect(() => {
-    cancelAnimationFrame(raf.current);
-    setRetraining(false);
-  }, [agent]);
-
-  // Wipe the table and pretrain again a few episodes per frame, so the curve draws itself.
-  const retrain = () => {
-    agent.reset();
-    setRetraining(true);
-    const env = characterEnv(characterIndex);
-    const step = () => {
-      agent.pretrain(4, env);
-      if (agent.trainedEpisodes < PRETRAIN_EPISODES) raf.current = requestAnimationFrame(step);
-      else setRetraining(false);
-    };
-    raf.current = requestAnimationFrame(step);
-  };
 
   const history = agent.history;
   const rows = history.map((e, i) => {
@@ -54,7 +44,7 @@ export function LivePanel({ agent, characterIndex, simSpeed, onSimSpeed, isAI }:
   return (
     <div className="absolute bottom-4 right-4 z-10 w-[380px] bg-black/70 backdrop-blur-sm rounded-lg p-3 text-white text-xs">
       <div className="flex items-baseline justify-between mb-1">
-        <h3 className="text-sm font-bold">Learning curve: {characterList[characterIndex].name} agent</h3>
+        <h3 className="text-sm font-bold">Learning curve: {characterName} on {levelName}</h3>
         <span className="text-gray-400">ε {(agent.epsilon * 100).toFixed(1)}%</span>
       </div>
       <p className="text-gray-400 mb-1">
@@ -78,6 +68,26 @@ export function LivePanel({ agent, characterIndex, simSpeed, onSimSpeed, isAI }:
         <span>Avg steps: {m ? m.averageSteps.toFixed(0) : '–'}</span>
         <span>Live cleared: {clearedPct === null ? '–' : `${clearedPct.toFixed(0)}%`}</span>
       </div>
+      <div className="flex items-center gap-1 mt-2" role="radiogroup" aria-label="Who plays">
+        <span className="text-gray-300 mr-1">Who plays</span>
+        {DRIVERS.map(d => (
+          <button
+            key={d.id}
+            role="radio"
+            aria-checked={driver === d.id}
+            title={d.title}
+            onClick={() => onDriver(d.id)}
+            className={`px-2 py-0.5 rounded-full ${driver === d.id ? 'bg-white text-black' : 'bg-white/10 hover:bg-white/20'}`}
+          >
+            {d.label}
+          </button>
+        ))}
+      </div>
+      {driver !== 'rl' && (
+        <p className="text-gray-400 mt-1">
+          The {driver} doesn't learn, so this curve stays still. The counter at the top left shows how many of its episodes clear the board.
+        </p>
+      )}
       <div className="flex items-center gap-2 mt-2">
         <label className="text-gray-300" htmlFor="sim-speed">AI speed</label>
         <select
@@ -90,15 +100,15 @@ export function LivePanel({ agent, characterIndex, simSpeed, onSimSpeed, isAI }:
           {[1, 4, 16, 64].map(s => <option key={s} value={s}>{s}×</option>)}
         </select>
         <button
-          onClick={retrain}
-          disabled={retraining}
+          onClick={onRetrain}
+          disabled={!!training}
           className="ml-auto px-2 py-1 rounded bg-white/10 hover:bg-white/20 disabled:opacity-50"
           title="Forget everything and pretrain again, drawing the curve as it goes"
         >
-          {retraining ? `Training… ${agent.trainedEpisodes}/${PRETRAIN_EPISODES}` : 'Retrain from scratch'}
+          {training ? `Training… ${training.done}/${training.total}` : 'Retrain from scratch'}
         </button>
         <button
-          onClick={() => downloadFile(`q-table-${characterList[characterIndex].name}.json`, JSON.stringify(agent.toJSON(), null, 1))}
+          onClick={() => downloadFile(`q-table-${characterName}-${levelName}.json`, JSON.stringify(agent.toJSON(), null, 1))}
           className="px-2 py-1 rounded bg-white/10 hover:bg-white/20"
           title="Download Q-table, visit counts and episode history"
         >

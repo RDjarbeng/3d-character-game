@@ -1,8 +1,9 @@
-import { useRef, useState, useEffect } from 'react';
+import { useRef, useState, useEffect, useMemo } from 'react';
 import { Box } from '@react-three/drei';
 import { Environment as DreiEnvironment } from '@react-three/drei';
 import { useFrame } from '@react-three/fiber';
 import * as THREE from 'three';
+import { SPEED, TileMap } from '../ai/env';
 
 interface ExplosionParticle {
   position: THREE.Vector3;
@@ -77,9 +78,39 @@ interface EnvironmentProps {
   onPillarDestroyed: (position: [number, number, number]) => void;
   /** Off when the AI runs faster than real time: hundreds of explosions a second would bury the scene. */
   triggerExplosion?: boolean;
+  /** Level floor: mud and pits. */
+  map?: TileMap;
 }
 
-export function Environment({ destroyedPillars, triggerExplosion = true }: EnvironmentProps) {
+const TILE_LOOK = {
+  mud: { color: '#5b4128', y: 0.004 },
+  pit: { color: '#05060a', y: 0.006 },
+} as const;
+
+/** Mud and pit cells drawn as flat squares on the platform. */
+function LevelFloor({ map }: { map: TileMap }) {
+  const cells = useMemo(
+    () =>
+      [...map.tiles.entries()].flatMap(([key, tile]) => {
+        if (tile === 'floor') return [];
+        const [x, z] = key.split(',').map(Number);
+        return [{ key, x, z, tile }];
+      }),
+    [map]
+  );
+  return (
+    <group>
+      {cells.map(c => (
+        <mesh key={c.key} position={[c.x, TILE_LOOK[c.tile].y, c.z]} rotation={[-Math.PI / 2, 0, 0]} receiveShadow>
+          <planeGeometry args={[SPEED, SPEED]} />
+          <meshStandardMaterial color={TILE_LOOK[c.tile].color} roughness={1} />
+        </mesh>
+      ))}
+    </group>
+  );
+}
+
+export function Environment({ destroyedPillars, triggerExplosion = true, map }: EnvironmentProps) {
   const [explosions, setExplosions] = useState<{ id: number; position: [number, number, number] }[]>([]);
   const nextExplosionId = useRef(0);
 
@@ -117,6 +148,8 @@ export function Environment({ destroyedPillars, triggerExplosion = true }: Envir
       >
         <meshStandardMaterial color="#2d3748" />
       </Box>
+
+      {map && <LevelFloor map={map} />}
 
       {/* Pillars */}
       {[...Array(8)].map((_, i) => {

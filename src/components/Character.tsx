@@ -4,7 +4,12 @@ import { useFrame } from '@react-three/fiber';
 import { Box, Sphere } from '@react-three/drei';
 import * as THREE from 'three';
 import { QAgent } from '../ai/QAgent';
-import { PillarEnv, PILLARS, Vec3, physicsStep, actionToVelocity, stateKey, rewardParts, randomStart } from '../ai/env';
+import { PILLARS, TileMap, Vec3, Action, physicsStep, actionToVelocity, encodeState, rewardParts, randomStart, tileAt } from '../ai/env';
+import { LevelId } from '../ai/levels';
+import { plannerFor, scriptedAction } from '../ai/baselines';
+
+/** Who drives when the AI is on: the learning agent, or one of the two hand-made players. */
+export type Driver = 'rl' | 'script' | 'planner';
 import { telemetry, recordTick } from '../ai/telemetry';
 import { BODY_R, newAlienState, stepAlien } from './alienMotion';
 
@@ -16,10 +21,8 @@ import { BODY_R, newAlienState, stepAlien } from './alienMotion';
 const STEPS_PER_SECOND = 12;
 const TICK = 1 / STEPS_PER_SECOND;
 const MAX_TICKS_PER_FRAME = 3;
-/** Live AI episodes that haven't cleared the board by now are cut off and restarted. */
-export const LIVE_MAX_STEPS = 1500;
-/** Offline episodes each character's agent gets before it first appears. */
-export const PRETRAIN_EPISODES = 400;
+/** Live AI episodes that haven't cleared the board by now (25 s at 1x) are cut off and restarted. */
+export const LIVE_MAX_STEPS = 300;
 
 const characters = [
   {
@@ -76,9 +79,12 @@ interface CharacterProps {
   isAI?: boolean;
   /** Game steps per normal step while the AI drives (1 = real time). */
   simSpeed?: number;
+  levelId: LevelId;
+  map?: TileMap;
+  driver?: Driver;
 }
 
-export function Character({ index, position: initialPosition, onPillarDestroyed, onEpisodeEnd, boardId, agent, isAI = false, simSpeed = 1 }: CharacterProps) {
+export function Character({ index, position: initialPosition, onPillarDestroyed, onEpisodeEnd, boardId, agent, isAI = false, simSpeed = 1, levelId, map, driver = 'rl' }: CharacterProps) {
   const groupRef = useRef<THREE.Group | THREE.Mesh>();
   const positionRef = useRef<Vec3>([...initialPosition]);
   const velocityRef = useRef<Vec3>([0, 0, 0]);
@@ -107,7 +113,12 @@ export function Character({ index, position: initialPosition, onPillarDestroyed,
     telemetry.trail = [];
     telemetry.episodeSteps = 0;
     agent.beginEpisode();
-  }, [boardId, agent]);
+    // A new level may have a pit where the character is standing.
+    if (tileAt(map, positionRef.current) === 'pit' && map) {
+      positionRef.current = [...map.spawn] as Vec3;
+      prevPosRef.current = positionRef.current;
+    }
+  }, [boardId, agent, map]);
 
   useEffect(() => {
     if (groupRef.current) {
@@ -181,8 +192,12 @@ export function Character({ index, position: initialPosition, onPillarDestroyed,
     const remaining = remainingRef.current;
     const aiActive = isAI && remaining.length > 0;
 
-    const state = aiActive ? stateKey(pos, remaining) : '';
-    const action = aiActive ? agent.chooseAction(state) : null;
+    const learning = aiActive && driver === 'rl';
+    const state = learning ? encodeState(agent.stateRep, pos, remaining) : '';
+    let action: Action | null = null;
+    if (learning) action = agent.chooseAction(state);
+    else if (aiActive && driver === 'script') action = scriptedAction(pos, remaining);
+    else if (aiActive && driver === 'planner') action = plannerFor(characterRadius, levelId, map).action(pos, remaining);
     if (action) {
       velocityRef.current = actionToVelocity(action, characterSpeed);
       if (index === 0) {
@@ -190,31 +205,34 @@ export function Character({ index, position: initialPosition, onPillarDestroyed,
       }
     }
 
-    const { next, hits } = physicsStep(pos, velocityRef.current, remaining, characterRadius);
+    const { next, hits, fell } = physicsStep(pos, velocityRef.current, remaining, characterRadius, map);
     const nextRemaining = remaining.filter(i => !hits.includes(i));
     for (const i of hits) onPillarDestroyed(PILLARS[i]);
 
     remainingRef.current = nextRemaining;
     positionRef.current = next;
+    if (fell) prevPosRef.current = next; // dropped back at the spawn: jump there, don't slide
     if (velocityRef.current[0] !== 0 || velocityRef.current[2] !== 0) stepsRef.current++;
     if (releasePending.current.x) { velocityRef.current[0] = 0; releasePending.current.x = false; }
     if (releasePending.current.z) { velocityRef.current[2] = 0; releasePending.current.z = false; }
 
     if (action) {
-      const parts = rewardParts(pos, remaining, next, nextRemaining, hits.length);
       const terminal = nextRemaining.length === 0;
-      agent.learn(state, action, parts.total, stateKey(next, nextRemaining), terminal);
-      if (hits.length) agent.recordPillarDestroyed(hits.length);
+      if (learning) {
+        const parts = rewardParts(pos, remaining, next, nextRemaining, hits.length);
+        agent.learn(state, action, parts.total, encodeState(agent.stateRep, next, nextRemaining), terminal);
+        if (hits.length) agent.recordPillarDestroyed(hits.length);
+        telemetry.parts = parts;
+      }
       telemetry.action = action;
-      telemetry.parts = parts;
       telemetry.episodeSteps++;
 
       const truncated = !terminal && telemetry.episodeSteps >= LIVE_MAX_STEPS;
       if (terminal || truncated) {
-        agent.completeEpisode(terminal, 'live');
+        if (learning) agent.completeEpisode(terminal, 'live');
         // Loop: new episode from a random free cell so the agent keeps learning on screen.
         remainingRef.current = PILLARS.map((_, i) => i);
-        positionRef.current = randomStart(Math.random, characterRadius);
+        positionRef.current = randomStart(Math.random, characterRadius, map);
         prevPosRef.current = positionRef.current; // jump there, don't slide
         velocityRef.current = [0, 0, 0];
         telemetry.trail = [];
@@ -277,7 +295,3 @@ export function Character({ index, position: initialPosition, onPillarDestroyed,
 
 export const characterList = characters;
 
-/** Environment matching a character's body: training uses the same hitbox it plays with. */
-export function characterEnv(index: number) {
-  return new PillarEnv({ radius: characters[index].radius, speed: characters[index].speed, randomStart: true });
-}
