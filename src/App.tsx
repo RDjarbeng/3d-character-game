@@ -1,31 +1,34 @@
 import React, { Suspense, useState, useEffect, useCallback } from 'react';
 import { Canvas } from '@react-three/fiber';
-import { Character, characterList } from './components/Character';
+import { Character, characterList, characterEnv, PRETRAIN_EPISODES } from './components/Character';
 import { Environment } from './components/Environment';
 import { Controls } from './components/Controls';
-import { ChevronLeft, ChevronRight, Trophy, Timer, Crown, Bot } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Trophy, Timer, Crown, Bot, FlaskConical, Activity } from 'lucide-react';
 import { QAgent } from './ai/QAgent';
-import { AIStats } from './components/AIStats';
+import { LivePanel } from './components/LivePanel';
+import { DiagnosticsPanel } from './components/DiagnosticsPanel';
+import { ValueOverlay } from './components/ValueOverlay';
+import { TrainingLab } from './components/TrainingLab';
 
-const PRETRAIN_EPISODES = 400;
-
-function createAgent() {
-  const agent = new QAgent();
-  // Fresh (or old-format) table: learn offline first so the on-screen AI isn't
-  // wandering for minutes. Takes well under a second.
-  if (agent.trainedEpisodes < PRETRAIN_EPISODES) agent.pretrain(PRETRAIN_EPISODES - agent.trainedEpisodes);
+/**
+ * One agent per character. They used to share one table trained with the Robot's
+ * hitbox, so the Alien (smaller hitbox) got stuck one step short of pillars.
+ */
+function createAgent(index: number) {
+  const agent = new QAgent({ storageKey: `qagent_v3_char${index}` });
+  // Fresh table: learn offline first so the on-screen AI isn't wandering for
+  // minutes. Takes well under a second.
+  if (agent.trainedEpisodes < PRETRAIN_EPISODES) agent.pretrain(PRETRAIN_EPISODES - agent.trainedEpisodes, characterEnv(index));
   return agent;
 }
 
-function LoadingScreen() {
-  return (
-    <div className="absolute inset-0 flex items-center justify-center">
-      <div className="bg-black/50 backdrop-blur-sm rounded-lg p-4 text-white">
-        <p className="text-lg">Loading Scene...</p>
-      </div>
-    </div>
-  );
+function createAgents() {
+  try { localStorage.removeItem('qagent_progress_v2'); } catch { /* no storage */ }
+  return characterList.map((_, i) => createAgent(i));
 }
+
+// v2: the game now runs at 12 steps a second instead of 60, so older times don't compare.
+const HIGH_SCORES_KEY = 'highScores_v2';
 
 function ErrorFallback() {
   return (
@@ -70,27 +73,62 @@ function formatTime(ms: number): string {
   return `${minutes}:${seconds.toString().padStart(2, '0')}`;
 }
 
+const iconButton =
+  'absolute top-4 z-20 bg-black/50 backdrop-blur-sm rounded-full p-2 text-white hover:bg-white/10 transition-colors';
+
 function App() {
   const [selectedCharacter, setSelectedCharacter] = useState(0);
   const [score, setScore] = useState(0);
   const [destroyedPillars, setDestroyedPillars] = useState<[number, number, number][]>([]);
   const [gameCompleted, setGameCompleted] = useState(false);
-  const [startTime] = useState(Date.now());
+  const [startTime, setStartTime] = useState(Date.now());
   const [endTime, setEndTime] = useState<number | null>(null);
   const [currentTime, setCurrentTime] = useState(0);
   const [showCharacterSelect, setShowCharacterSelect] = useState(false);
   const [isAIPlaying, setIsAIPlaying] = useState(false);
-  const [agent] = useState(createAgent);
-  const [aiMetrics, setAIMetrics] = useState(() => agent.getPerformanceMetrics());
-
-  useEffect(() => {
-    const timer = setInterval(() => setAIMetrics(agent.getPerformanceMetrics()), 500);
-    return () => clearInterval(timer);
-  }, [agent]);
+  const [agents] = useState(createAgents);
+  const agent: QAgent = agents[selectedCharacter];
+  const [boardId, setBoardId] = useState(0);
+  const [simSpeed, setSimSpeed] = useState(1);
+  const [diagnostics, setDiagnostics] = useState(false);
+  const [labOpen, setLabOpen] = useState(false);
+  const [liveEpisodes, setLiveEpisodes] = useState({ total: 0, cleared: 0 });
   const [highScores, setHighScores] = useState<Record<number, HighScore>>(() => {
-    const saved = localStorage.getItem('highScores');
+    const saved = localStorage.getItem(HIGH_SCORES_KEY);
     return saved ? JSON.parse(saved) : {};
   });
+
+  /** Every mode or character switch starts a clean run, so a best time is always one human run. */
+  const resetBoard = useCallback(() => {
+    setDestroyedPillars([]);
+    setStartTime(Date.now());
+    setCurrentTime(0);
+    setEndTime(null);
+    setGameCompleted(false);
+    setBoardId(b => b + 1);
+  }, []);
+
+  const handleEpisodeEnd = useCallback((cleared: boolean) => {
+    setDestroyedPillars([]);
+    setLiveEpisodes(e => ({ total: e.total + 1, cleared: e.cleared + (cleared ? 1 : 0) }));
+  }, []);
+
+  // Saves are throttled while playing, so write the latest tables when the page closes.
+  useEffect(() => {
+    const save = () => agents.forEach(a => a.saveProgress());
+    window.addEventListener('beforeunload', save);
+    return () => window.removeEventListener('beforeunload', save);
+  }, [agents]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement) return;
+      if (e.key === 'd' || e.key === 'D') setDiagnostics(d => !d);
+      if (e.key === 'l' || e.key === 'L') setLabOpen(o => !o);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
 
   useEffect(() => {
     if (!gameCompleted) {
@@ -116,7 +154,8 @@ function App() {
   }, [destroyedPillars]);
 
   useEffect(() => {
-    if (destroyedPillars.length === 8 && !endTime) {
+    // AI episodes loop and never count as a run.
+    if (destroyedPillars.length === 8 && !endTime && !isAIPlaying) {
       const finalTime = Date.now() - startTime;
       setEndTime(finalTime);
       setGameCompleted(true);
@@ -130,17 +169,24 @@ function App() {
           }
         };
         setHighScores(newHighScores);
-        localStorage.setItem('highScores', JSON.stringify(newHighScores));
+        localStorage.setItem(HIGH_SCORES_KEY, JSON.stringify(newHighScores));
       }
     }
-  }, [destroyedPillars, endTime, startTime, selectedCharacter, highScores]);
+  }, [destroyedPillars, endTime, startTime, selectedCharacter, highScores, isAIPlaying]);
 
   const displayTime = endTime || currentTime;
+
+  const switchCharacter = (delta: number) => {
+    const next = selectedCharacter + delta;
+    if (gameCompleted || next < 0 || next >= characterList.length) return;
+    setSelectedCharacter(next);
+    resetBoard();
+  };
 
   return (
     <div className="w-full h-screen bg-gradient-to-b from-gray-900 to-gray-800">
       {/* Character Selection UI */}
-      <div 
+      <div
         className={`absolute top-0 left-0 right-0 z-10 p-4 transition-transform duration-300 ${
           showCharacterSelect ? 'translate-y-0' : '-translate-y-full'
         }`}
@@ -148,11 +194,7 @@ function App() {
         <div className="max-w-md mx-auto bg-black/50 backdrop-blur-sm rounded-lg p-4">
           <div className="flex items-center justify-between">
             <button
-              onClick={() => {
-                if (!gameCompleted && selectedCharacter > 0) {
-                  setSelectedCharacter(prev => prev - 1);
-                }
-              }}
+              onClick={() => switchCharacter(-1)}
               className="p-2 hover:bg-white/10 rounded-full transition-colors"
               aria-label="Previous character"
               disabled={gameCompleted}
@@ -161,11 +203,7 @@ function App() {
             </button>
             <h2 className="text-xl font-bold text-white">{characterList[selectedCharacter].name}</h2>
             <button
-              onClick={() => {
-                if (!gameCompleted && selectedCharacter < characterList.length - 1) {
-                  setSelectedCharacter(prev => prev + 1);
-                }
-              }}
+              onClick={() => switchCharacter(1)}
               className="p-2 hover:bg-white/10 rounded-full transition-colors"
               aria-label="Next character"
               disabled={gameCompleted}
@@ -179,7 +217,7 @@ function App() {
       {/* Toggle Character Selection Button */}
       <button
         onClick={() => setShowCharacterSelect(prev => !prev)}
-        className="absolute top-4 right-4 z-20 bg-black/50 backdrop-blur-sm rounded-full p-2 text-white hover:bg-white/10 transition-colors"
+        className={`${iconButton} right-4`}
         aria-label="Toggle character selection"
       >
         {showCharacterSelect ? '↑' : '↓'}
@@ -187,12 +225,36 @@ function App() {
 
       {/* AI Control Toggle */}
       <button
-        onClick={() => setIsAIPlaying(prev => !prev)}
-        className="absolute top-4 right-16 z-20 bg-black/50 backdrop-blur-sm rounded-full p-2 text-white hover:bg-white/10 transition-colors"
+        onClick={() => {
+          setIsAIPlaying(prev => !prev);
+          resetBoard();
+        }}
+        className={`${iconButton} right-16`}
         aria-label="Toggle AI control"
+        title="Let the AI play (it keeps learning, episode after episode)"
         disabled={gameCompleted}
       >
-        <Bot className={isAIPlaying ? "text-green-400" : "text-white"} size={24} />
+        <Bot className={isAIPlaying ? 'text-green-400' : 'text-white'} size={24} />
+      </button>
+
+      {/* Diagnostics Toggle */}
+      <button
+        onClick={() => setDiagnostics(d => !d)}
+        className={`${iconButton} right-28`}
+        aria-label="Toggle diagnostics"
+        title="Diagnostics (D): Q-values, TD error, value map on the floor"
+      >
+        <Activity className={diagnostics ? 'text-sky-400' : 'text-white'} size={24} />
+      </button>
+
+      {/* Training Lab */}
+      <button
+        onClick={() => setLabOpen(o => !o)}
+        className={`${iconButton} right-40`}
+        aria-label="Open Training Lab"
+        title="Training Lab (L): run seeded experiments and compare learning curves"
+      >
+        <FlaskConical className={labOpen ? 'text-sky-400' : 'text-white'} size={24} />
       </button>
 
       {/* Score and Timer Display */}
@@ -201,19 +263,26 @@ function App() {
           <div className="bg-black/50 backdrop-blur-sm rounded-lg p-4 text-white">
             <p className="text-2xl font-bold">Score: {score}</p>
             <p className="text-sm">Pillars: {destroyedPillars.length} / 8</p>
-          </div>
-          <div className="bg-black/50 backdrop-blur-sm rounded-lg p-4 text-white">
-            <div className="flex items-center gap-2">
-              <Timer className="w-5 h-5" />
-              <p className="text-xl font-mono">{formatTime(displayTime)}</p>
-            </div>
-            {highScores[selectedCharacter] && (
-              <div className="flex items-center gap-2 mt-1 text-yellow-400">
-                <Crown className="w-4 h-4" />
-                <p className="text-sm">Best: {formatTime(highScores[selectedCharacter].time)}</p>
-              </div>
+            {isAIPlaying && (
+              <p className="text-sm text-gray-300">
+                AI episodes this session: {liveEpisodes.total} ({liveEpisodes.cleared} cleared)
+              </p>
             )}
           </div>
+          {!isAIPlaying && (
+            <div className="bg-black/50 backdrop-blur-sm rounded-lg p-4 text-white">
+              <div className="flex items-center gap-2">
+                <Timer className="w-5 h-5" />
+                <p className="text-xl font-mono">{formatTime(displayTime)}</p>
+              </div>
+              {highScores[selectedCharacter] && (
+                <div className="flex items-center gap-2 mt-1 text-yellow-400">
+                  <Crown className="w-4 h-4" />
+                  <p className="text-sm">Best: {formatTime(highScores[selectedCharacter].time)}</p>
+                </div>
+              )}
+            </div>
+          )}
         </div>
       </div>
 
@@ -229,7 +298,7 @@ function App() {
               <p className="text-yellow-400 mb-4">New Record! 🎉</p>
             )}
             <button
-              onClick={() => window.location.reload()}
+              onClick={resetBoard}
               className="mt-6 px-6 py-2 bg-white text-black rounded-full font-semibold hover:bg-gray-200 transition-colors"
             >
               Play Again
@@ -246,32 +315,49 @@ function App() {
               index={selectedCharacter}
               position={[0, 0, 0]}
               onPillarDestroyed={handlePillarDestroyed}
-              destroyedPillars={destroyedPillars}
+              onEpisodeEnd={handleEpisodeEnd}
+              boardId={boardId}
               agent={agent}
               isAI={isAIPlaying}
+              simSpeed={simSpeed}
             />
+            {diagnostics && <ValueOverlay agent={agent} />}
             <Environment
               destroyedPillars={destroyedPillars}
               onPillarDestroyed={handlePillarDestroyed}
-              triggerExplosion={true}
+              triggerExplosion={!(isAIPlaying && simSpeed > 1)}
             />
             <Controls />
           </Suspense>
         </Canvas>
       </ErrorBoundary>
 
-      {isAIPlaying && <AIStats metrics={aiMetrics} />}
+      {(isAIPlaying || diagnostics) && (
+        <LivePanel
+          agent={agent}
+          characterIndex={selectedCharacter}
+          simSpeed={simSpeed}
+          onSimSpeed={setSimSpeed}
+          isAI={isAIPlaying}
+        />
+      )}
+      {diagnostics && <DiagnosticsPanel agent={agent} characterName={characterList[selectedCharacter].name} />}
+      {labOpen && <TrainingLab onClose={() => setLabOpen(false)} />}
 
       {/* Instructions */}
-      <div className="absolute bottom-4 left-4 right-4 text-white text-center">
-        <div className="max-w-md mx-auto bg-black/50 backdrop-blur-sm rounded-lg p-4">
-          <p className="text-sm">
-            Use arrow keys to move • Mouse to orbit • Scroll to zoom
-            <br />
-            <span className="text-yellow-400">Destroy all pillars to win!</span>
-          </p>
+      {!diagnostics && !isAIPlaying && (
+        <div className="absolute bottom-4 left-4 right-4 text-white text-center pointer-events-none">
+          <div className="max-w-md mx-auto bg-black/50 backdrop-blur-sm rounded-lg p-4">
+            <p className="text-sm">
+              Use arrow keys to move • Mouse to orbit • Scroll to zoom
+              <br />
+              <span className="text-yellow-400">Destroy all pillars to win!</span>
+              <br />
+              <span className="text-gray-300">Bot: watch the AI learn • D: diagnostics • L: Training Lab</span>
+            </p>
+          </div>
         </div>
-      </div>
+      )}
     </div>
   );
 }

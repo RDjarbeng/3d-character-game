@@ -11,16 +11,55 @@ Welcome to the repository for my 3D game project, which incorporates Three.js fo
 
 ## Reinforcement Learning Agent
 
-- **Initial Setup**: The RL agent starts with an epsilon value of around 0.4. This means:
-  - 40% of the actions taken by the agent are random (exploratory), allowing it to discover new strategies.
-  - 60% of the actions are based on exploitation, maximizing reward based on previously learned information.
+Each character learns by trial and error (tabular Q-learning) to find and smash all 8 pillars in as few steps as it can.
 
-- **Learning Process**: As the game progresses, the epsilon value decreases, transitioning the agent from exploration to exploitation, refining its strategy over time.
+The agent sees one thing: where the nearest standing pillar is. The left-right gap and the forward-back gap are each rounded to one of 5 values (far left, left, level, right, far right, and the same for forward and back), which gives 5 times 5 = 25 states. It moves up, down, left or right. For training it gets +10 per pillar (the 100 points on screen are only the score), a cost of 0.05 per step, and the distance it closed toward the nearest pillar that step, which is negative when it moves away.
 
-- **Current Status**: The agent encountered an issue where it got stuck after destroying approximately 4 pillars. This is where development paused, but there's potential for further refinement.
+- Before you first see it, each agent practises for 400 episodes on a copy of the game that runs without graphics. This takes about a second. Exploration starts at 100% random moves and falls to 2% over 300 episodes.
+- The Robot and the Alien each have their own agent, trained with their own hitbox. They used to share one table trained with the Robot's hitbox, and the Alien then got stuck one step short of pillars. The Robot hits a pillar from two steps away, so it seldom stands one step away and learns those states poorly; the Alien needs that last step every time.
+- Press the robot button at the top right to let the AI play. It keeps learning, and each time it clears the board a new episode starts from a random cell. You can run it at 1x, 4x, 16x or 64x speed and watch its learning curve grow.
+
+## Diagnostics mode (press D)
+
+Diagnostics shows what the agent knows and why it makes each move, live, while the AI or you are playing.
+
+![Diagnostics mode: Q-values and last update on the left, value and policy painted on the floor, learning curve on the right](docs/diagnostics.png)
+
+- The Q-values, exploration probability and visit count of each action in the current state.
+- The last update written out step by step: the reward split into step cost, pillar bonus and shaping, the target, the TD error (how wrong the old estimate was) and the Q-value before and after.
+- A trace of recent TD errors. When it flattens near zero, the agent has stopped being surprised and has converged.
+- The whole policy as a 5 by 5 map of the 25 states. Click a cell to inspect it.
+- The same policy painted on the arena floor: each tile is shaded by how much the agent values standing there, a cone shows the move it would make, and a line shows its recent path.
+
+## Training Lab (press L)
+
+The Lab answers questions about the agent with experiments, and draws the learning curves as they come in. It trains many fresh agents on the graphics-free copy of the game, in a background thread so the game stays smooth.
+
+![Training Lab: learning curves with 95% confidence bands for four variants](docs/training-lab.png)
+
+Every variant is trained from scratch several times with different random seeds, and every variant gets the same seeds, so any gap between curves comes from the variant itself. Each curve is the mean over seeds with a 95% confidence band. Progress is measured with a separate test in which the agent makes no random moves. **Success** is the share of 32 fixed start cells from which the agent clears all 8 pillars within 300 steps.
+
+The table gives success after the last training episode, as the mean over seeds, with the 95% confidence interval after the plus or minus sign.
+
+| Experiment (seeds, episodes) | What it compares | Result |
+|---|---|---|
+| Hitbox shift (8, 400) | Training with the Robot's hitbox against training with the hitbox the agent is tested on | Trained and tested as the Alien: 100% (plus or minus 0) on every seed. Trained as the Robot and tested as the Alien: 94.5% (plus or minus 2.8). Trained and tested as the Robot: 97.3% (plus or minus 2.9), with dips to about 60% late in training |
+| Reward shaping (8, 400) | No shaping, the textbook discounted shaping from [Ng, Harada and Russell (1999)](https://people.eecs.berkeley.edu/~pabbeel/cs287-fa09/readings/NgHaradaRussell-shaping-ICML1999.pdf), and the undiscounted shaping the game uses | No shaping: 84.8%. Both shaped versions: 100%. The game skips the textbook form because it pays a little reward for standing still against a wall, which trapped the agent in earlier testing |
+| Q-learning vs SARSA (8, 400) | Q-learning, SARSA and Expected SARSA | All reach 100%; at 8 seeds the differences are within noise |
+| State representation x reward (5, 800) | The 25-state view against the exact position plus which pillars are left (17 by 17 cells times 256 pillar combinations, about 74,000 states), each with and without shaping | Without shaping, the 74,000-state agent fails every test for the first 480 episodes and ends at 65%. With shaping, both reach 100% |
+
+The last row shows that a dense reward and a good state design can stand in for each other. Without shaping, the agent only learns about a state after it stumbles onto a pillar from there by chance. With 74,000 states that takes hundreds of episodes, while the 25-state view reuses what it learns at one pillar for all the others. With shaping, a single visit already tells the agent which way is closer, so the big table catches up. In practice: if you cannot design a compact state, shape the reward, and the other way round.
+
+You can download the raw runs as CSV, or run the same experiments in the terminal and get the same numbers:
+
+```bash
+npm run experiment            # all four experiments
+npm run experiment hitbox     # one experiment; IDs: hitbox, shaping, algorithms, representation
+```
 
 ## Features
 
+- **Lumpy Alien**: the Rolling Alien's eye is a lump that sticks out past its body. Rolling forward or back it moves smoothly; rolling sideways the lump catches the floor once per turn, so the Alien vaults over it, hops, spins in the air and lands with a small bounce. The game runs at 12 steps a second with smooth animation in between, slow enough to see each turn.
 - **Destruction Mechanics**: The game features dynamic explosions when the character impacts a pillar, enhancing the visual and interactive experience.
 - **Scoring System**: Each pillar destroyed awards the player 100 points, encouraging efficiency and strategy in gameplay.
 
@@ -34,7 +73,7 @@ Welcome to the repository for my 3D game project, which incorporates Three.js fo
 If you're interested in continuing the development or experimenting with the RL agent, here's what you need:
 
 1. **Basic Knowledge**: Familiarity with ReactJS and 3D modeling would be beneficial.
-2. **Environment Setup**: Ensure you have Node.js installed for ReactJS development.
+2. **Environment Setup**: Ensure you have Node.js installed, then run `npm install` and `npm run dev`.
 
 ## Follow the Development
 
@@ -42,7 +81,7 @@ For updates and progress on this project, follow me on [X (formerly Twitter)](ht
 
 ## Acknowledgements
 
-This project was made with [bolt.new](https://bolt.new).
+The initial project implementation was made with [bolt.new](https://bolt.new). It has been modified with gemini (antigravity-google) and Claude (anthropic) since then
 Developer: <a href="https://rdjarbeng.com">Richard Djarbeng</a>
 
 ---

@@ -1,0 +1,273 @@
+// Seeded multi-run experiments. Pure TypeScript: the browser runs it in a Web Worker,
+// and `npm run experiment` runs the same code in Node, so the numbers match.
+import { Algorithm, QAgent } from './QAgent';
+import { PillarEnv, Shaping, StateRep, Vec3, randomStart } from './env';
+import { mulberry32 } from './rng';
+
+export interface VariantConfig {
+  label: string;
+  algorithm: Algorithm;
+  stateRep: StateRep;
+  shaping: Shaping;
+  /** Hitbox the agent trains with, and the one it is tested with. */
+  trainRadius: number;
+  evalRadius: number;
+  /** Train from random cells (true) or always from the centre (false). */
+  randomStart: boolean;
+  alpha?: number;
+  gamma?: number;
+}
+
+export interface ExperimentSpec {
+  id: string;
+  title: string;
+  question: string;
+  /** What to look for once the curves are in. */
+  reading: string;
+  variants: VariantConfig[];
+  episodes: number;
+  seeds: number;
+  evalEvery: number;
+}
+
+/** Greedy test: same fixed random start cells for every run, all 8 pillars, no exploration. */
+export const EVAL_STARTS = 32;
+export const EVAL_MAX_STEPS = 300;
+
+const BASE: VariantConfig = {
+  label: '',
+  algorithm: 'q-learning',
+  stateRep: 'relative',
+  shaping: 'undiscounted',
+  trainRadius: 0.75,
+  evalRadius: 0.75,
+  randomStart: true,
+};
+
+const v = (label: string, over: Partial<VariantConfig>): VariantConfig => ({ ...BASE, ...over, label });
+
+export const PRESETS: ExperimentSpec[] = [
+  {
+    id: 'hitbox',
+    title: 'Hitbox shift',
+    question:
+      'The game used to train every character with the Robot hitbox (0.75), but the Alien hits pillars at 0.6. How much does that mismatch cost?',
+    reading:
+      'Only one number changes between training and test. Training on the body you test with is the only variant at 100% on every seed. The Robot-trained policy is less reliable on the Alien (the bug that shipped) and also unstable late in training, on both bodies. The reason is coverage: the Robot hits a pillar from two steps away, so it seldom stands one step away: in 400 episodes it updates those four states about half as often as the Alien does, which has to take that last step every time. Open Diagnostics and compare N(s,a) for the cells next to the centre of the policy map.',
+    variants: [
+      v('Train Robot, test Robot', { trainRadius: 0.75, evalRadius: 0.75, randomStart: false }),
+      v('Train Robot, test Alien', { trainRadius: 0.75, evalRadius: 0.6, randomStart: false }),
+      v('Train Alien, test Alien', { trainRadius: 0.6, evalRadius: 0.6, randomStart: false }),
+    ],
+    episodes: 400,
+    seeds: 8,
+    evalEvery: 20,
+  },
+  {
+    id: 'shaping',
+    title: 'Reward shaping',
+    question:
+      'The reward adds "distance closed this step" on top of +10 per pillar. Does that help, and does the textbook discounted form behave as well as the undiscounted one the game uses?',
+    reading:
+      'Sparse reward has to stumble onto pillars by chance, so it learns slower and plateaus lower. Discounted shaping is the form with the policy-invariance guarantee (Ng et al. 1999), but it pays (1 - gamma) * distance for standing still, which looked like a wall trap in earlier testing. With random starts the two shaped versions end up level.',
+    variants: [
+      v('No shaping (sparse)', { shaping: 'none' }),
+      v("Discounted: γΦ(s') − Φ(s)", { shaping: 'discounted' }),
+      v("Undiscounted: Φ(s') − Φ(s)", { shaping: 'undiscounted' }),
+    ],
+    episodes: 400,
+    seeds: 8,
+    evalEvery: 20,
+  },
+  {
+    id: 'algorithms',
+    title: 'Q-learning vs SARSA',
+    question: 'Off-policy Q-learning, on-policy SARSA and Expected SARSA on the same task, same seeds.',
+    reading:
+      'There is no cliff here, so the classic SARSA "safe path" effect is small. Expected SARSA averages over the next action instead of sampling it, which removes one source of noise from every update.',
+    variants: [
+      v('Q-learning', { algorithm: 'q-learning' }),
+      v('SARSA', { algorithm: 'sarsa' }),
+      v('Expected SARSA', { algorithm: 'expected-sarsa' }),
+    ],
+    episodes: 400,
+    seeds: 8,
+    evalEvery: 20,
+  },
+  {
+    id: 'representation',
+    title: 'State representation x reward',
+    question:
+      'The agent sees only a 5x5 binned vector to the nearest pillar (25 states). What if it saw everything: exact position plus which pillars are left (about 74,000 states)? And does the answer depend on the reward?',
+    reading:
+      'With sparse reward the full state is hopeless for hundreds of episodes: every one of its states has to be reached by chance before it learns anything, while the 25-state abstraction shares what it learns across all pillars. With shaping, each single visit already says which way is closer, so the big table catches up. Dense reward and a good abstraction partly substitute for each other.',
+    variants: [
+      v('Relative, sparse reward', { stateRep: 'relative', shaping: 'none' }),
+      v('Absolute, sparse reward', { stateRep: 'absolute', shaping: 'none' }),
+      v('Relative, shaped reward', { stateRep: 'relative', shaping: 'undiscounted' }),
+      v('Absolute, shaped reward', { stateRep: 'absolute', shaping: 'undiscounted' }),
+    ],
+    episodes: 800,
+    seeds: 5,
+    evalEvery: 40,
+  },
+];
+
+export interface EvalPoint {
+  variant: number;
+  seed: number;
+  episode: number;
+  /** Greedy test: % of start cells from which all 8 pillars are cleared within EVAL_MAX_STEPS. */
+  successRate: number;
+  /** Greedy test: mean steps to clear, failures counted as EVAL_MAX_STEPS. */
+  evalSteps: number;
+  /** Training episodes since the last point (exploration on). */
+  trainReturn: number;
+  trainSteps: number;
+  statesSeen: number;
+}
+
+export function evalStarts(radius: number): Vec3[] {
+  const rng = mulberry32(12345);
+  return Array.from({ length: EVAL_STARTS }, () => randomStart(rng, radius));
+}
+
+export function evaluate(agent: QAgent, cfg: VariantConfig, starts = evalStarts(cfg.evalRadius)) {
+  const env = new PillarEnv({ radius: cfg.evalRadius, stateRep: cfg.stateRep, shaping: cfg.shaping, maxSteps: EVAL_MAX_STEPS });
+  let cleared = 0;
+  let steps = 0;
+  for (const start of starts) {
+    let s = env.reset(start);
+    for (;;) {
+      const r = env.step(agent.chooseAction(s, false));
+      s = r.state;
+      if (r.done) {
+        if (r.terminal) cleared++;
+        steps += env.steps;
+        break;
+      }
+    }
+  }
+  return { successRate: (100 * cleared) / starts.length, evalSteps: steps / starts.length };
+}
+
+interface Run {
+  variant: number;
+  seed: number;
+  cfg: VariantConfig;
+  agent: QAgent;
+  env: PillarEnv;
+  starts: Vec3[];
+}
+
+function makeRuns(spec: ExperimentSpec): Run[] {
+  const runs: Run[] = [];
+  spec.variants.forEach((cfg, variant) => {
+    const starts = evalStarts(cfg.evalRadius);
+    for (let seed = 0; seed < spec.seeds; seed++) {
+      // Common random numbers: seed k uses the same env stream in every variant.
+      const gamma = cfg.gamma ?? 0.9;
+      const agent = new QAgent({ persist: false, algorithm: cfg.algorithm, alpha: cfg.alpha, gamma, rng: mulberry32(1000 + seed) });
+      const env = new PillarEnv({
+        radius: cfg.trainRadius,
+        shaping: cfg.shaping,
+        gamma,
+        stateRep: cfg.stateRep,
+        randomStart: cfg.randomStart,
+        rng: mulberry32(2000 + seed),
+      });
+      runs.push({ variant, seed, cfg, agent, env, starts });
+    }
+  });
+  return runs;
+}
+
+function point(run: Run, trainReturn: number, trainSteps: number): EvalPoint {
+  const { successRate, evalSteps } = evaluate(run.agent, run.cfg, run.starts);
+  return {
+    variant: run.variant,
+    seed: run.seed,
+    episode: run.agent.trainedEpisodes,
+    successRate,
+    evalSteps,
+    trainReturn,
+    trainSteps,
+    statesSeen: run.agent.tableSize,
+  };
+}
+
+/**
+ * Advance every run in lockstep, one evaluation interval at a time, so all curves
+ * grow together. Yields the new points after each interval.
+ */
+export function* runExperiment(spec: ExperimentSpec): Generator<EvalPoint[]> {
+  const runs = makeRuns(spec);
+  yield runs.map(r => point(r, NaN, NaN));
+  for (let done = 0; done < spec.episodes; done += spec.evalEvery) {
+    const n = Math.min(spec.evalEvery, spec.episodes - done);
+    const batch: EvalPoint[] = [];
+    for (const run of runs) {
+      run.agent.pretrain(n, run.env);
+      const recent = run.agent.history.slice(-n);
+      const mean = (f: (e: (typeof recent)[number]) => number) => recent.reduce((s, e) => s + f(e), 0) / recent.length;
+      batch.push(point(run, mean(e => e.return), mean(e => e.steps)));
+    }
+    yield batch;
+  }
+}
+
+export type Metric = 'successRate' | 'evalSteps' | 'trainReturn' | 'trainSteps' | 'statesSeen';
+
+export interface AggRow {
+  episode: number;
+  [key: string]: number | [number, number] | undefined;
+}
+
+/**
+ * Per episode and variant: mean across seeds and a 95% confidence band
+ * (mean +- 1.96 standard errors). Keys: m{variant} and b{variant}.
+ */
+export function aggregate(points: EvalPoint[], nVariants: number, metric: Metric): AggRow[] {
+  const byEp = new Map<number, EvalPoint[]>();
+  for (const p of points) {
+    if (!Number.isFinite(p[metric])) continue;
+    const list = byEp.get(p.episode) ?? [];
+    list.push(p);
+    byEp.set(p.episode, list);
+  }
+  return [...byEp.keys()].sort((a, b) => a - b).map(episode => {
+    const row: AggRow = { episode };
+    for (let vi = 0; vi < nVariants; vi++) {
+      const xs = byEp.get(episode)!.filter(p => p.variant === vi).map(p => p[metric]);
+      if (!xs.length) continue;
+      const mean = xs.reduce((s, x) => s + x, 0) / xs.length;
+      const sd = xs.length > 1 ? Math.sqrt(xs.reduce((s, x) => s + (x - mean) ** 2, 0) / (xs.length - 1)) : 0;
+      const half = (1.96 * sd) / Math.sqrt(xs.length);
+      row[`m${vi}`] = mean;
+      row[`b${vi}`] = [mean - half, mean + half];
+    }
+    return row;
+  });
+}
+
+/** Final-point summary per variant, for the results table and the CLI. */
+export function summarise(points: EvalPoint[], spec: ExperimentSpec) {
+  const last = Math.max(...points.map(p => p.episode));
+  const auc = aggregate(points, spec.variants.length, 'successRate');
+  return spec.variants.map((cfg, vi) => {
+    const fin = points.filter(p => p.variant === vi && p.episode === last);
+    const m = (f: (p: EvalPoint) => number) => fin.reduce((s, p) => s + f(p), 0) / (fin.length || 1);
+    // Area under the success curve, as a % of the best possible: rewards learning fast, not just ending well.
+    const ys = auc.map(r => (r[`m${vi}`] as number | undefined) ?? 0);
+    const area = ys.length > 1 ? ys.slice(1).reduce((s, y, i) => s + (y + ys[i]) / 2, 0) / (ys.length - 1) : ys[0] ?? 0;
+    return {
+      label: cfg.label,
+      episode: last,
+      seeds: fin.length,
+      successRate: m(p => p.successRate),
+      evalSteps: m(p => p.evalSteps),
+      statesSeen: m(p => p.statesSeen),
+      successAuc: area,
+    };
+  });
+}
