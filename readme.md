@@ -19,6 +19,38 @@ The agent sees one thing: where the nearest standing pillar is. The left-right g
 - The Robot and the Alien each have their own agent, trained with their own hitbox. They used to share one table trained with the Robot's hitbox, and the Alien then got stuck one step short of pillars. The Robot hits a pillar from two steps away, so it seldom stands one step away and learns those states poorly; the Alien needs that last step every time.
 - Press the robot button at the top right to let the AI play. It keeps learning, and each time it clears the board a new episode starts from a random cell. You can run it at 1x, 4x, 16x or 64x speed and watch its learning curve grow.
 
+## Levels: when learning beats a script
+
+On the open floor you could skip learning. A [ten-line script](src/ai/baselines.ts) that walks along the longer gap toward the nearest pillar clears every start in about 50 steps, with no training. The learning agent does slightly better (45 steps), but it needs training and the script does not.
+
+Learning pays off when the level has rules the programmer did not write into the script. The game has three levels (pick one at the top of the screen). Nothing tells the script or the learner what the floor does:
+
+- **Open floor**: nothing hidden.
+- **Mud**: mud covers the straight roads out of the middle, and a dry route goes round it. A move that starts in mud fails two times in three, and you stay where you are.
+- **Moat**: a ring of pits with two narrow bridges. Fall in and you start again from the middle. No pillar lines up with a bridge, so walking straight at a pillar always ends in a pit.
+
+Each level compares the learning agent with two hand-made players. The **script** is the program above. The **planner** is handed the level's true rules and computes the route with the fewest steps on average (value iteration), so it is the best a player can expect to do. You can switch between all three under "Who plays" in the AI panel, or compare them in the Training Lab (the "Script vs learning" tabs).
+
+The table gives results from 32 fixed start cells, averaged over 5 training seeds, after 2,000 training episodes. Success means clearing all 8 pillars within 300 steps; steps is the average number of steps to clear, with failures counted as 300. Every 100% below held on every seed.
+
+| Level | Script | Learner A: cell + nearest pillar | Learner B: cell + pillars left | Planner (told the rules) |
+|---|---|---|---|---|
+| Open floor | 100%, 50 steps | 100%, 45 steps | 100%, 50 steps | 100%, 44 steps |
+| Mud | 100%, 56 steps | 100%, 49 steps | 100%, 56 steps | 100%, 47 steps |
+| Moat | 9% success | 85%, 102 steps | 100%, 52 steps | 100%, 46 steps |
+
+On the Moat the script falls in, respawns and makes the same move again, so it almost never finishes. To succeed a player has to walk away from the pillar first, toward a bridge. Learner B works this out from falling, and ends within 6 steps of the planner without ever being told where the pits are. Training it takes about 1.5 seconds on a laptop (1,500 episodes). A script could only do the same if someone first mapped the pits and wrote the detour in by hand, and again for every new level.
+
+What the learner does not find by itself is how to describe the situation. A person chose both state designs, and neither one wins everywhere:
+
+- Learner A (2,312 states) shares what it learns across every set of pillars left, so it finds the dry route through Mud. On the Moat it reaches only 85%. The likely reason is that same sharing: standing on the same cell, heading for the same pillar, can call for a different bridge depending on which pillars are already gone, and A cannot tell those cases apart.
+- Learner B (about 74,000 states) tells them apart and solves the Moat, but it has to learn each set of pillars left separately, so in 2,000 episodes it never finds the Mud route (56 steps, level with the script).
+- The 25-state agent from the open floor sees only where the nearest pillar is, not the floor. On the Moat it reaches 73%: well above the script's 9%, short of 100% because it cannot see the pits.
+
+In the game each level uses the learner that did best on it. With Learner B on every level, the learner still beats the script on the Moat and ties it elsewhere.
+
+In short: use a script when you know the rules, and let the agent learn when the level has rules you did not write down.
+
 ## Diagnostics mode (press D)
 
 Diagnostics shows what the agent knows and why it makes each move, live, while the AI or you are playing.
@@ -59,7 +91,7 @@ npm run experiment hitbox     # one experiment; IDs: hitbox, shaping, algorithms
 
 ## Features
 
-- **Lumpy Alien**: the Rolling Alien's eye is a lump that sticks out past its body. Rolling forward or back it moves smoothly; rolling sideways the lump catches the floor once per turn, so the Alien vaults over it, hops, spins in the air and lands with a small bounce. The game runs at 12 steps a second with smooth animation in between, slow enough to see each turn.
+- **Lumpy Alien**: the Rolling Alien's eye is a lump that sticks out past its body. Rolling forward or back it moves smoothly; rolling sideways the lump catches the floor once per turn, so the Alien vaults over it, hops, spins in the air and lands with a small bounce. The game runs at 12 steps a second with smooth animation in between, slow enough to see each turn. The lump is cosmetic: the hitbox and the AI's moves are unchanged, so it makes no difference to learning.
 - **Destruction Mechanics**: The game features dynamic explosions when the character impacts a pillar, enhancing the visual and interactive experience.
 - **Scoring System**: Each pillar destroyed awards the player 100 points, encouraging efficiency and strategy in gameplay.
 
