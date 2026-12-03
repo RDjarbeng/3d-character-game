@@ -1,10 +1,14 @@
 import { useRef, useEffect } from 'react';
+import type React from 'react';
 import { useFrame } from '@react-three/fiber';
 import { Box, Sphere } from '@react-three/drei';
 import * as THREE from 'three';
 import { QAgent } from '../ai/QAgent';
 import { PillarEnv, PILLARS, Vec3, physicsStep, actionToVelocity, stateKey, rewardParts, randomStart } from '../ai/env';
 import { telemetry, recordTick } from '../ai/telemetry';
+
+const ROLL_AXIS = new THREE.Vector3();
+const ROLL_Q = new THREE.Quaternion();
 
 const TICK = 1 / 60; // physics runs at a fixed 60 Hz whatever the screen refresh rate
 const MAX_TICKS_PER_FRAME = 5;
@@ -16,7 +20,7 @@ export const PRETRAIN_EPISODES = 400;
 const characters = [
   {
     name: 'Robot',
-    Component: ({ position, rotation }: { position: [number, number, number], rotation: number }) => (
+    Component: ({ position, rotation }: { position: [number, number, number], rotation: number, rollRef?: React.Ref<THREE.Group> }) => (
       <group position={position} rotation={[0, rotation, 0]}>
         <Box args={[1, 1.5, 1]} position={[0, 0.75, 0]} castShadow>
           <meshStandardMaterial color="#4a5568" />
@@ -37,13 +41,19 @@ const characters = [
   },
   {
     name: 'Rolling Alien',
-    Component: ({ position }: { position: [number, number, number], rotation: number }) => (
-      <Sphere args={[0.6, 32, 32]} position={[position[0], position[1] + 0.6, position[2]]} castShadow>
-        <meshStandardMaterial color="#68d391" />
-        <Sphere args={[0.2, 16, 16]} position={[0.4, 0.4, 0]} castShadow>
-          <meshStandardMaterial color="#000000" />
-        </Sphere>
-      </Sphere>
+    // Pivot at the sphere's centre (0.6 up): rolling about the floor point swung it through the platform.
+    // The eye is there so the roll is visible.
+    Component: ({ position, rollRef }: { position: [number, number, number], rotation: number, rollRef?: React.Ref<THREE.Group> }) => (
+      <group position={[position[0], position[1] + 0.6, position[2]]}>
+        <group ref={rollRef}>
+          <Sphere args={[0.6, 32, 32]} castShadow>
+            <meshStandardMaterial color="#68d391" />
+          </Sphere>
+          <Sphere args={[0.2, 16, 16]} position={[0.4, 0.4, 0]} castShadow>
+            <meshStandardMaterial color="#000000" />
+          </Sphere>
+        </group>
+      </group>
     ),
     radius: 0.6,
     speed: 0.5
@@ -70,6 +80,7 @@ export function Character({ index, position: initialPosition, onPillarDestroyed,
   const velocityRef = useRef<Vec3>([0, 0, 0]);
   const rotationRef = useRef(0);
   const accRef = useRef(0);
+  const rollRef = useRef<THREE.Group>(null);
   const SelectedCharacter = characters[index].Component;
   const characterRadius = characters[index].radius;
   const characterSpeed = characters[index].speed;
@@ -93,6 +104,7 @@ export function Character({ index, position: initialPosition, onPillarDestroyed,
       groupRef.current.rotation.y = 0;
       groupRef.current.rotation.z = 0;
     }
+    rollRef.current?.quaternion.identity();
   }, [index]);
 
   useEffect(() => {
@@ -143,6 +155,22 @@ export function Character({ index, position: initialPosition, onPillarDestroyed,
     };
   }, [index, characterSpeed, isAI]);
 
+  /**
+   * Roll without slipping: turn by distance / radius about the horizontal axis
+   * perpendicular to the motion (up x direction), applied in world space so x and z
+   * rolls compose correctly. Uses the distance actually moved, so a ball pushed
+   * against a wall does not spin.
+   */
+  const roll = (from: Vec3, to: Vec3) => {
+    const dx = to[0] - from[0];
+    const dz = to[2] - from[2];
+    const dist = Math.hypot(dx, dz);
+    if (!rollRef.current || dist === 0) return;
+    ROLL_AXIS.set(dz / dist, 0, -dx / dist);
+    ROLL_Q.setFromAxisAngle(ROLL_AXIS, dist / characterRadius);
+    rollRef.current.quaternion.premultiply(ROLL_Q);
+  };
+
   /** One fixed physics tick. The AI observes, acts and learns from the real transition. */
   const tick = () => {
     const pos = positionRef.current;
@@ -164,6 +192,7 @@ export function Character({ index, position: initialPosition, onPillarDestroyed,
 
     remainingRef.current = nextRemaining;
     positionRef.current = next;
+    if (index === 1) roll(pos, next);
 
     if (action) {
       const parts = rewardParts(pos, remaining, next, nextRemaining, hits.length);
@@ -204,15 +233,7 @@ export function Character({ index, position: initialPosition, onPillarDestroyed,
 
     groupRef.current.position.set(...positionRef.current);
 
-    if (index === 1) {
-      const rollSpeed = 2;
-      if (velocityRef.current[2] !== 0) {
-        groupRef.current.rotation.x -= velocityRef.current[2] * rollSpeed;
-      }
-      if (velocityRef.current[0] !== 0) {
-        groupRef.current.rotation.z -= velocityRef.current[0] * rollSpeed;
-      }
-    } else {
+    if (index === 0) {
       const currentRotation = groupRef.current.rotation.y;
       const targetRotation = rotationRef.current;
       const rotationDiff = targetRotation - currentRotation;
@@ -225,7 +246,7 @@ export function Character({ index, position: initialPosition, onPillarDestroyed,
 
   return (
     <group ref={groupRef as any}>
-      <SelectedCharacter position={[0, 0, 0]} rotation={rotationRef.current} />
+      <SelectedCharacter position={[0, 0, 0]} rotation={rotationRef.current} rollRef={rollRef} />
     </group>
   );
 }
