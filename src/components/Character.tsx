@@ -6,31 +6,16 @@ import * as THREE from 'three';
 import { QAgent } from '../ai/QAgent';
 import { PillarEnv, PILLARS, Vec3, physicsStep, actionToVelocity, stateKey, rewardParts, randomStart } from '../ai/env';
 import { telemetry, recordTick } from '../ai/telemetry';
-
-const ROLL_AXIS = new THREE.Vector3();
-const ROLL_Q = new THREE.Quaternion();
+import { BODY_R, newAlienState, stepAlien } from './alienMotion';
 
 /**
- * The Alien is a lumpy ball: its eye (radius 0.2, centre 0.57 from the body's
- * centre) sticks out 0.17 past the 0.6 body. When the lump comes round to the
- * bottom it pushes the body up, and gravity brings it back down. Rolling
- * forward or back the eye stays on the side and the ride is smooth; rolling
- * sideways it gallops, lifting up to 0.17 about 8 times a second. Visual only:
- * the hitbox and the AI's grid are unchanged.
+ * Game steps per second. Each step moves 0.5 units (the AI's grid), and frames in
+ * between are animated smoothly. At 60 steps a second the characters crossed the
+ * arena in a quarter of a second, far too fast to see the Alien roll.
  */
-const ALIEN_BODY_R = 0.6;
-const ALIEN_EYE = new THREE.Vector3(0.4, 0.4, 0);
-const ALIEN_EYE_R = 0.2;
-const ALIEN_GRAVITY = 20;
-const EYE_WORLD = new THREE.Vector3();
-
-/** Height of the body's centre when its lowest point (body or lump) rests on the floor. */
-function alienSupport(q: THREE.Quaternion): number {
-  return Math.max(ALIEN_BODY_R, ALIEN_EYE_R - EYE_WORLD.copy(ALIEN_EYE).applyQuaternion(q).y);
-}
-
-const TICK = 1 / 60; // physics runs at a fixed 60 Hz whatever the screen refresh rate
-const MAX_TICKS_PER_FRAME = 5;
+const STEPS_PER_SECOND = 12;
+const TICK = 1 / STEPS_PER_SECOND;
+const MAX_TICKS_PER_FRAME = 3;
 /** Live AI episodes that haven't cleared the board by now are cut off and restarted. */
 export const LIVE_MAX_STEPS = 1500;
 /** Offline episodes each character's agent gets before it first appears. */
@@ -61,7 +46,7 @@ const characters = [
   {
     name: 'Rolling Alien',
     // Pivot at the sphere's centre (0.6 up): rolling about the floor point swung it through the platform.
-    // The eye is a lump that sticks out past the body; see ALIEN_* below for how it lifts the Alien.
+    // The eye is a lump that sticks out past the body; alienMotion.ts makes it lift and lurch the Alien.
     Component: ({ position, rollRef }: { position: [number, number, number], rotation: number, rollRef?: React.Ref<THREE.Group> }) => (
       <group position={[position[0], position[1] + 0.6, position[2]]}>
         <group ref={rollRef}>
@@ -89,7 +74,7 @@ interface CharacterProps {
   boardId: number;
   agent: QAgent;
   isAI?: boolean;
-  /** Physics ticks per 60 Hz tick while the AI drives (1 = real time). */
+  /** Game steps per normal step while the AI drives (1 = real time). */
   simSpeed?: number;
 }
 
@@ -100,7 +85,13 @@ export function Character({ index, position: initialPosition, onPillarDestroyed,
   const rotationRef = useRef(0);
   const accRef = useRef(0);
   const rollRef = useRef<THREE.Group>(null);
-  const hopRef = useRef({ y: 0.6, vy: 0 });
+  const alienRef = useRef(newAlienState());
+  // Position before the latest step: frames are drawn between the two.
+  const prevPosRef = useRef<Vec3>([...initialPosition]);
+  // A key tapped between two steps still moves one step.
+  const stepsRef = useRef(0);
+  const keyDownAt = useRef({ x: -1, z: -1 });
+  const releasePending = useRef({ x: false, z: false });
   const SelectedCharacter = characters[index].Component;
   const characterRadius = characters[index].radius;
   const characterSpeed = characters[index].speed;
@@ -126,7 +117,7 @@ export function Character({ index, position: initialPosition, onPillarDestroyed,
     }
     rollRef.current?.quaternion.identity();
     rollRef.current?.position.set(0, 0, 0);
-    hopRef.current = { y: ALIEN_BODY_R, vy: 0 };
+    alienRef.current = newAlienState();
   }, [index]);
 
   useEffect(() => {
@@ -134,7 +125,22 @@ export function Character({ index, position: initialPosition, onPillarDestroyed,
     velocityRef.current = [0, 0, 0];
     if (isAI) return;
 
+    const press = (axis: 'x' | 'z') => {
+      const i = axis === 'x' ? 0 : 2;
+      // Starting from rest: take the first step on the next frame instead of waiting a full step.
+      if (velocityRef.current[i] === 0) accRef.current = TICK;
+      keyDownAt.current[axis] = stepsRef.current;
+      releasePending.current[axis] = false;
+    };
+    const release = (axis: 'x' | 'z') => {
+      if (keyDownAt.current[axis] === stepsRef.current) releasePending.current[axis] = true;
+      else velocityRef.current[axis === 'x' ? 0 : 2] = 0;
+    };
+
     const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.repeat) return;
+      if (event.key === 'ArrowUp' || event.key === 'ArrowDown') press('z');
+      if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') press('x');
       switch (event.key) {
         case 'ArrowUp':
           velocityRef.current[2] = -characterSpeed;
@@ -156,16 +162,8 @@ export function Character({ index, position: initialPosition, onPillarDestroyed,
     };
 
     const handleKeyUp = (event: KeyboardEvent) => {
-      switch (event.key) {
-        case 'ArrowUp':
-        case 'ArrowDown':
-          velocityRef.current[2] = 0;
-          break;
-        case 'ArrowLeft':
-        case 'ArrowRight':
-          velocityRef.current[0] = 0;
-          break;
-      }
+      if (event.key === 'ArrowUp' || event.key === 'ArrowDown') release('z');
+      if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') release('x');
     };
 
     window.addEventListener('keydown', handleKeyDown);
@@ -176,22 +174,6 @@ export function Character({ index, position: initialPosition, onPillarDestroyed,
       window.removeEventListener('keyup', handleKeyUp);
     };
   }, [index, characterSpeed, isAI]);
-
-  /**
-   * Roll without slipping: turn by distance / radius about the horizontal axis
-   * perpendicular to the motion (up x direction), applied in world space so x and z
-   * rolls compose correctly. Uses the distance actually moved, so a ball pushed
-   * against a wall does not spin.
-   */
-  const roll = (from: Vec3, to: Vec3) => {
-    const dx = to[0] - from[0];
-    const dz = to[2] - from[2];
-    const dist = Math.hypot(dx, dz);
-    if (!rollRef.current || dist === 0) return;
-    ROLL_AXIS.set(dz / dist, 0, -dx / dist);
-    ROLL_Q.setFromAxisAngle(ROLL_AXIS, dist / characterRadius);
-    rollRef.current.quaternion.premultiply(ROLL_Q);
-  };
 
   /** One fixed physics tick. The AI observes, acts and learns from the real transition. */
   const tick = () => {
@@ -214,7 +196,9 @@ export function Character({ index, position: initialPosition, onPillarDestroyed,
 
     remainingRef.current = nextRemaining;
     positionRef.current = next;
-    if (index === 1) roll(pos, next);
+    if (velocityRef.current[0] !== 0 || velocityRef.current[2] !== 0) stepsRef.current++;
+    if (releasePending.current.x) { velocityRef.current[0] = 0; releasePending.current.x = false; }
+    if (releasePending.current.z) { velocityRef.current[2] = 0; releasePending.current.z = false; }
 
     if (action) {
       const parts = rewardParts(pos, remaining, next, nextRemaining, hits.length);
@@ -231,6 +215,7 @@ export function Character({ index, position: initialPosition, onPillarDestroyed,
         // Loop: new episode from a random free cell so the agent keeps learning on screen.
         remainingRef.current = PILLARS.map((_, i) => i);
         positionRef.current = randomStart(Math.random, characterRadius);
+        prevPosRef.current = positionRef.current; // jump there, don't slide
         velocityRef.current = [0, 0, 0];
         telemetry.trail = [];
         telemetry.episodeSteps = 0;
@@ -245,29 +230,31 @@ export function Character({ index, position: initialPosition, onPillarDestroyed,
 
   useFrame((_, delta) => {
     if (!groupRef.current) return;
-    // Fixed timestep: same game speed (and fair best times) on 60, 120 and 144 Hz screens.
-    accRef.current = Math.min(accRef.current + delta, TICK * MAX_TICKS_PER_FRAME);
+    const dt = Math.min(delta, 0.1);
+    // Fixed steps: same game speed (and fair best times) on 60, 120 and 144 Hz screens.
+    accRef.current = Math.min(accRef.current + dt, TICK * MAX_TICKS_PER_FRAME);
     const perTick = isAI ? simSpeed : 1;
     while (accRef.current >= TICK) {
       accRef.current -= TICK;
-      for (let k = 0; k < perTick; k++) tick();
+      for (let k = 0; k < perTick; k++) {
+        prevPosRef.current = positionRef.current;
+        tick();
+      }
     }
 
-    groupRef.current.position.set(...positionRef.current);
+    // Draw between the last two steps so motion is smooth at any frame rate.
+    const a = accRef.current / TICK;
+    const from = prevPosRef.current;
+    const to = positionRef.current;
+    const x = from[0] + (to[0] - from[0]) * a;
+    const z = from[2] + (to[2] - from[2]) * a;
+    groupRef.current.position.set(x, 0, z);
 
     if (index === 1 && rollRef.current) {
-      // The lump can only push the body up (contact); between pushes the body falls.
-      const support = alienSupport(rollRef.current.quaternion);
-      const hop = hopRef.current;
-      if (support >= hop.y) {
-        hop.y = support;
-        hop.vy = 0;
-      } else {
-        hop.vy -= ALIEN_GRAVITY * Math.min(delta, 0.05);
-        hop.y = Math.max(support, hop.y + hop.vy * Math.min(delta, 0.05));
-        if (hop.y === support) hop.vy = 0;
-      }
-      rollRef.current.position.y = hop.y - ALIEN_BODY_R;
+      const alien = alienRef.current;
+      stepAlien(alien, x, z, dt);
+      rollRef.current.quaternion.copy(alien.q);
+      rollRef.current.position.y = alien.y - BODY_R;
     }
 
     if (index === 0) {

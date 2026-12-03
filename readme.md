@@ -59,6 +59,7 @@ npm run experiment hitbox     # one experiment; IDs: hitbox, shaping, algorithms
 
 ## Features
 
+- **Lumpy Alien**: the Rolling Alien's eye is a lump that sticks out past its body. Rolling forward or back it moves smoothly; rolling sideways the lump catches the floor once per turn, so the Alien vaults over it, hops, spins in the air and lands with a small bounce. The game runs at 12 steps a second with smooth animation in between, slow enough to see each turn.
 - **Destruction Mechanics**: The game features dynamic explosions when the character impacts a pillar, enhancing the visual and interactive experience.
 - **Scoring System**: Each pillar destroyed awards the player 100 points, encouraging efficiency and strategy in gameplay.
 

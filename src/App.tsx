@@ -27,6 +27,9 @@ function createAgents() {
   return characterList.map((_, i) => createAgent(i));
 }
 
+// v2: the game now runs at 12 steps a second instead of 60, so older times don't compare.
+const HIGH_SCORES_KEY = 'highScores_v2';
+
 function ErrorFallback() {
   return (
     <div className="absolute inset-0 flex items-center justify-center">
@@ -91,7 +94,7 @@ function App() {
   const [labOpen, setLabOpen] = useState(false);
   const [liveEpisodes, setLiveEpisodes] = useState({ total: 0, cleared: 0 });
   const [highScores, setHighScores] = useState<Record<number, HighScore>>(() => {
-    const saved = localStorage.getItem('highScores');
+    const saved = localStorage.getItem(HIGH_SCORES_KEY);
     return saved ? JSON.parse(saved) : {};
   });
 
@@ -166,7 +169,7 @@ function App() {
           }
         };
         setHighScores(newHighScores);
-        localStorage.setItem('highScores', JSON.stringify(newHighScores));
+        localStorage.setItem(HIGH_SCORES_KEY, JSON.stringify(newHighScores));
       }
     }
   }, [destroyedPillars, endTime, startTime, selectedCharacter, highScores, isAIPlaying]);
