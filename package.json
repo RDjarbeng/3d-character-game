@@ -8,7 +8,9 @@
     "build": "vite build",
     "lint": "eslint .",
     "preview": "vite preview",
-    "experiment": "tsx scripts/experiment.ts"
+    "experiment": "tsx scripts/experiment.ts",
+    "curriculum": "tsx scripts/curriculum.ts",
+    "train-models": "tsx scripts/train-models.ts"
   },
   "dependencies": {
     "@react-three/drei": "^9.99.5",

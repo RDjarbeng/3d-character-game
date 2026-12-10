@@ -13,6 +13,7 @@ import {
 } from '../ai/experiment';
 import type { WorkerIn, WorkerOut } from '../ai/trainer.worker';
 import { SERIES, INK, SURFACE, axisProps, downloadFile } from './viz';
+import { CurriculumResults } from './CurriculumResults';
 
 interface RunState {
   spec: ExperimentSpec;
@@ -162,6 +163,7 @@ function toCsv(run: RunState): string {
 }
 
 export function TrainingLab({ onClose }: { onClose: () => void }) {
+  const [section, setSection] = useState<'levels' | 'tabular'>('levels');
   const [presetId, setPresetId] = useState(PRESETS[0].id);
   const preset = PRESETS.find(p => p.id === presetId)!;
   const [seeds, setSeeds] = useState(preset.seeds);
@@ -241,6 +243,24 @@ export function TrainingLab({ onClose }: { onClose: () => void }) {
             <X size={20} />
           </button>
         </header>
+
+        <div className="flex gap-1 mt-3 border-b border-white/10" role="tablist" aria-label="Lab section">
+          {([['levels', 'Levels and bodies (neural network)'], ['tabular', 'Open floor experiments (Q-table)']] as const).map(([id, label]) => (
+            <button
+              key={id}
+              role="tab"
+              aria-selected={section === id}
+              onClick={() => setSection(id)}
+              className={`px-3 py-1.5 text-xs -mb-px border-b-2 ${section === id ? 'border-white text-white' : 'border-transparent text-gray-400 hover:text-gray-200'}`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+
+        {section === 'levels' && <CurriculumResults />}
+        {section === 'tabular' && (
+        <>
 
         <nav className="flex flex-wrap gap-1 mt-3" role="tablist">
           {PRESETS.map(p => (
@@ -324,6 +344,8 @@ export function TrainingLab({ onClose }: { onClose: () => void }) {
               <span className="text-gray-500 self-center">Default seeds, same numbers headless: <code>npm run experiment {run.spec.id}</code></span>
             </div>
           </>
+        )}
+        </>
         )}
       </div>
     </aside>

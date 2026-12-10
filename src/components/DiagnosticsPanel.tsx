@@ -1,25 +1,10 @@
-import { useState, type ReactNode } from 'react';
-import { QAgent } from '../ai/QAgent';
-import { ACTIONS, BINS, PILLARS, StateRep, encodeState, nearest } from '../ai/env';
-import { telemetry } from '../ai/telemetry';
-import { INK, SERIES, valueColor } from './viz';
+import { type ReactNode } from 'react';
+import { ACTION_NAMES, BODIES } from '../ai/world';
+import { GameSession } from '../game/session';
+import { INK, SERIES } from './viz';
 import { useTick } from './useTick';
 
-const ARROW: Record<string, string> = { up: '↑', down: '↓', left: '←', right: '→' };
-
-const NEXT_VALUE: Record<QAgent['algorithm'], string> = {
-  'q-learning': "max_a' Q(s',a')",
-  sarsa: "Q(s',a'), a' sampled",
-  'expected-sarsa': "Σ π(a'|s') Q(s',a')",
-};
-
-const STATE_NAMES: Record<StateRep, string> = {
-  relative: 'where the nearest pillar is (25)',
-  'cell-target': 'cell + nearest pillar',
-  absolute: 'cell + pillars left',
-};
-const STATE_COUNTS: Record<StateRep, string> = { relative: '24', 'cell-target': '2,312', absolute: '73,984' };
-
+const ARROW = ['↑', '↓', '←', '→'];
 const f = (x: number, d = 2) => (Number.isFinite(x) ? x.toFixed(d) : '–');
 
 function Row({ label, value, hint }: { label: string; value: ReactNode; hint?: string }) {
@@ -40,191 +25,111 @@ function Section({ title, children }: { title: string; children: ReactNode }) {
   );
 }
 
-/** |TD error| over the last updates: spikes = surprise, a flat floor near 0 = converged. */
-function TdSparkline({ trace }: { trace: readonly number[] }) {
+const TILE_COLOR = { mud: '#5b4128', pit: '#05060a', ice: '#a5d8ff', wall: '#718096', floor: '#2d3748' } as const;
+
+/** The 5 x 5 patch of floor the network sees, centred on the agent (top = up). */
+function LocalView({ session }: { session: GameSession }) {
+  const w = session.world;
+  const pillars = new Set(w.level.pillars.flatMap(([i, j], k) => (w.remaining & (1 << k) ? [`${i},${j}`] : [])));
+  const cells = [];
+  for (let dj = -2; dj <= 2; dj++) for (let di = -2; di <= 2; di++) {
+    const i = w.s.i + di;
+    const j = w.s.j + dj;
+    const t = w.tile(i, j);
+    const here = di === 0 && dj === 0;
+    cells.push(
+      <div
+        key={`${di},${dj}`}
+        className="w-7 h-7 rounded-sm flex items-center justify-center text-[10px]"
+        style={{ background: TILE_COLOR[t], outline: here ? `2px solid ${INK.primary}` : 'none', outlineOffset: -2 }}
+        title={`${t}${pillars.has(`${i},${j}`) ? ', pillar' : ''}`}
+      >
+        {pillars.has(`${i},${j}`) ? '▮' : here ? '●' : ''}
+      </div>
+    );
+  }
+  return <div className="grid grid-cols-5 gap-[2px] w-fit">{cells}</div>;
+}
+
+function LossSparkline({ trace }: { trace: readonly number[] }) {
   const w = 300;
-  const h = 40;
-  if (trace.length < 2) return <p className="text-gray-500">No updates yet.</p>;
+  const h = 36;
+  if (trace.length < 2) return <p className="text-gray-500">No updates yet (learning starts after 1,000 steps).</p>;
   const max = Math.max(...trace, 1e-6);
   const pts = trace.map((v, i) => `${(i / (trace.length - 1)) * w},${h - (v / max) * h}`).join(' ');
-  const mean = trace.reduce((s, v) => s + v, 0) / trace.length;
   return (
     <div>
-      <svg width="100%" viewBox={`0 0 ${w} ${h}`} preserveAspectRatio="none" className="block h-10" role="img" aria-label="TD error trace">
-        <line x1={0} x2={w} y1={h - (mean / max) * h} y2={h - (mean / max) * h} stroke={INK.muted} strokeDasharray="3 3" strokeWidth={1} />
+      <svg width="100%" viewBox={`0 0 ${w} ${h}`} preserveAspectRatio="none" className="block h-9" role="img" aria-label="Training loss">
         <polyline points={pts} fill="none" stroke={SERIES[1]} strokeWidth={1.5} vectorEffect="non-scaling-stroke" />
       </svg>
       <div className="flex justify-between text-gray-500">
         <span>last {trace.length} updates</span>
-        <span>mean {f(mean, 3)} · max {f(max, 2)}</span>
+        <span>latest {f(trace[trace.length - 1], 4)}</span>
       </div>
     </div>
   );
 }
 
-/**
- * The whole learned policy on one grid. The agent only ever sees "which way is the
- * nearest pillar, roughly", so these 24 cells are everything it knows.
- */
-function PolicyMap({ agent, current, selected, onSelect }: { agent: QAgent; current: string; selected: string | null; onSelect: (s: string | null) => void }) {
-  const values: number[] = [];
-  for (const dz of BINS) for (const dx of BINS) {
-    const k = `${dx},${dz}`;
-    if (agent.hasState(k)) values.push(Math.max(...agent.peekQ(k)));
-  }
-  const lo = Math.min(...values);
-  const hi = Math.max(...values);
-  return (
-    <div>
-      <div className="grid grid-cols-5 gap-[2px] w-fit mx-auto" role="grid" aria-label="Greedy policy per state">
-        {BINS.map(dz =>
-          BINS.map(dx => {
-            const k = `${dx},${dz}`;
-            const seen = agent.hasState(k);
-            const q = agent.peekQ(k);
-            const v = Math.max(...q);
-            const n = agent.peekVisits(k).reduce((s, x) => s + x, 0);
-            const t = hi > lo ? (v - lo) / (hi - lo) : 0.5;
-            const isCur = k === current;
-            const isSel = k === selected;
-            return (
-              <button
-                key={k}
-                onClick={() => onSelect(isSel ? null : k)}
-                title={dx === 0 && dz === 0 ? 'On top of a pillar: never observed (it would already be hit)' : `state (${k}) · V = ${f(v)} · ${n} updates`}
-                className="w-11 h-11 rounded-sm flex flex-col items-center justify-center leading-none"
-                style={{
-                  background: seen ? valueColor(t) : '#262624',
-                  outline: isCur ? `2px solid ${INK.primary}` : isSel ? `2px dashed ${SERIES[3]}` : 'none',
-                  outlineOffset: -2,
-                  color: t > 0.6 ? '#111' : INK.primary,
-                }}
-              >
-                <span className="text-lg">{seen ? ARROW[ACTIONS[q.indexOf(v)]] : dx === 0 && dz === 0 ? '✕' : '·'}</span>
-                <span className="text-[9px] opacity-80">{seen ? (n > 999 ? `${(n / 1000).toFixed(0)}k` : n) : ''}</span>
-              </button>
-            );
-          })
-        )}
-      </div>
-      <p className="text-gray-500 mt-1 text-center">
-        Cell = where the nearest pillar is (columns: left→right, rows: up→down). Arrow = greedy action, shade = V(s) = max Q, number = updates. Solid outline = now; click a cell to inspect it.
-      </p>
-    </div>
-  );
-}
-
-export function DiagnosticsPanel({ agent, characterName }: { agent: QAgent; characterName: string }) {
-  useTick(100);
-  const [pinned, setPinned] = useState<string | null>(null);
-  // What the agent would observe right now, whoever is driving.
-  const current = telemetry.remaining.length ? encodeState(agent.stateRep, telemetry.pos, telemetry.remaining) : '';
-  const inspect = pinned ?? current;
-  const q = agent.peekQ(inspect);
-  const pi = agent.policy(inspect);
-  const visits = agent.peekVisits(inspect);
+export function DiagnosticsPanel({ session }: { session: GameSession }) {
+  useTick(150);
+  const agent = session.agent();
+  const o = agent.opts;
+  const w = session.world;
+  const q = agent.q(w.observe());
   const best = Math.max(...q);
-  const qMin = Math.min(...q, 0);
-  const qSpan = Math.max(best - qMin, 1e-6);
-  const u = agent.lastUpdate;
-  const parts = telemetry.parts;
-  const near = nearest(telemetry.pos, telemetry.remaining);
+  const lo = Math.min(...q);
+  const span = Math.max(best - lo, 1e-6);
+  const near = w.nearest();
 
   return (
     <div className="absolute top-44 left-4 z-10 w-[340px] max-h-[calc(100vh-12rem)] overflow-y-auto bg-black/75 backdrop-blur-sm rounded-lg p-3 text-white text-xs">
-      <h3 className="text-sm font-bold">Diagnostics: {characterName} agent</h3>
+      <h3 className="text-sm font-bold">Diagnostics: {BODIES[session.body].name}, level {w.level.id}</h3>
+      <p className="text-gray-400">{BODIES[session.body].moves}</p>
 
-      <Section title="Agent">
-        <Row label="algorithm" value={agent.algorithm} />
-        <Row label="α (learning rate)" value={agent.learningRate} />
-        <Row label="γ (discount)" value={agent.discountFactor} hint="Weight on future value. 0.9 ≈ a 10-step horizon." />
-        <Row
-          label="ε (exploration)"
-          value={`${f(agent.epsilon * 100, 1)}%`}
-          hint={`Linear decay ${agent.epsilonStart} → ${agent.epsilonMin} over ${agent.epsilonDecayEpisodes} episodes`}
-        />
-        <Row label="episodes · updates" value={`${agent.trainedEpisodes} · ${agent.totalUpdates.toLocaleString()}`} />
-        <Row label="state" value={STATE_NAMES[agent.stateRep]} />
-        <Row label="states in table" value={`${agent.tableSize.toLocaleString()} / ${STATE_COUNTS[agent.stateRep]}`} />
+      <Section title="Network">
+        <Row label="layers" value={[o.obsSize, ...o.hidden, o.actions].join(' → ')} hint="Inputs → hidden ReLU layers → one Q-value per move" />
+        <Row label="learning rate · γ" value={`${o.lr} · ${o.gamma}`} />
+        <Row label="ε (exploration)" value={`${f(agent.epsilon * 100, 0)}%`} />
+        <Row label="steps · updates" value={`${agent.envSteps.toLocaleString()} · ${agent.updates.toLocaleString()}`} />
+        <Row label="replay memory" value={`${agent.replaySize.toLocaleString()} / ${o.replay.toLocaleString()}`} />
       </Section>
 
-      <Section title={pinned ? `Inspecting state (${inspect}), pinned` : 'Current state'}>
-        {!pinned && (
-          <>
-            <Row label={agent.stateRep === 'relative' ? 's (dx, dz bins)' : 's'} value={current || '–'} />
-            <Row
-              label="nearest pillar"
-              value={near.idx >= 0 ? `#${near.idx} at (${f(PILLARS[near.idx][0], 1)}, ${f(PILLARS[near.idx][2], 1)}), d = ${f(near.dist)}` : '–'}
-            />
-            <Row label="position" value={`(${f(telemetry.pos[0], 1)}, ${f(telemetry.pos[2], 1)})`} />
-            <Row
-              label="last action"
-              value={telemetry.action ? `${ARROW[telemetry.action]} ${telemetry.action} (${agent.lastExplored ? 'explore' : 'greedy'})` : 'AI off: you are driving'}
-            />
-          </>
-        )}
-        <table className="w-full mt-1 font-mono">
-          <thead className="text-gray-400">
-            <tr>
-              <th className="text-left font-normal">a</th>
-              <th className="text-left font-normal">Q(s,a)</th>
-              <th className="text-right font-normal" title="Probability under the ε-greedy policy">π(a|s)</th>
-              <th className="text-right font-normal" title="Times this pair was updated">N(s,a)</th>
-            </tr>
-          </thead>
+      <Section title="What it sees">
+        <div className="flex gap-3">
+          <LocalView session={session} />
+          <div className="flex-1 space-y-0.5">
+            <Row label="nearest pillar" value={near.k >= 0 ? `${f(near.dist, 1)} away` : '–'} />
+            <Row label="velocity" value={`${w.s.vx}, ${w.s.vz}`} hint="Roller only, cells per step" />
+            <Row label="winding up" value={w.s.recover ? 'yes' : 'no'} hint="Hopper only" />
+            <p className="text-gray-500 pt-1">Plus range sensors in 8 directions for pits, walls, mud and ice further away.</p>
+          </div>
+        </div>
+      </Section>
+
+      <Section title="Q-values here">
+        <table className="w-full font-mono">
           <tbody>
-            {ACTIONS.map((a, i) => (
-              <tr key={a} className={q[i] === best ? 'text-white' : 'text-gray-400'}>
-                <td>{ARROW[a]} {a}</td>
-                <td className="w-32">
+            {ACTION_NAMES.map((a, k) => (
+              <tr key={a} className={q[k] === best ? 'text-white' : 'text-gray-400'}>
+                <td>{ARROW[k]} {a}</td>
+                <td className="w-40">
                   <div className="flex items-center gap-1">
-                    <div className="h-2 rounded-sm" style={{ width: `${Math.max(2, ((q[i] - qMin) / qSpan) * 64)}px`, background: q[i] === best ? SERIES[0] : INK.muted }} />
-                    <span>{f(q[i])}</span>
+                    <div className="h-2 rounded-sm" style={{ width: `${Math.max(2, ((q[k] - lo) / span) * 80)}px`, background: q[k] === best ? SERIES[0] : INK.muted }} />
+                    <span>{f(q[k], 3)}</span>
                   </div>
                 </td>
-                <td className="text-right">{f(pi[i] * 100, 0)}%</td>
-                <td className="text-right">{visits[i]}</td>
               </tr>
             ))}
           </tbody>
         </table>
+        <Row label="last move" value={session.lastAction >= 0 ? `${ARROW[session.lastAction]} ${agent.lastExplored ? '(random)' : '(greedy)'}` : '–'} />
       </Section>
 
-      <Section title="Last update">
-        {u ? (
-          <>
-            {parts && (
-              <Row
-                label="r = step + pillar + shaping"
-                value={`${f(parts.total)} = ${f(parts.step)} + ${f(parts.pillar, 0)} + ${f(parts.shaping)}`}
-                hint="Shaping = distance to the nearest pillar closed this step"
-              />
-            )}
-            <Row label={`V(s') = ${NEXT_VALUE[agent.algorithm]}`} value={u.terminal ? '0 (terminal)' : f(u.nextValue)} />
-            <Row label="target = r + γ·V(s')" value={f(u.target)} />
-            <Row label="δ = target − Q(s,a)" value={f(u.tdError, 3)} />
-            <Row label={`Q(${u.state}, ${u.action})`} value={`${f(u.qBefore, 3)} → ${f(u.qAfter, 3)}`} hint="Q += α·δ" />
-          </>
-        ) : (
-          <p className="text-gray-500">No updates yet.</p>
-        )}
+      <Section title="Training loss (Huber)">
+        <LossSparkline trace={agent.lossTrace} />
       </Section>
 
-      <Section title="|TD error|">
-        <TdSparkline trace={agent.tdTrace} />
-      </Section>
-
-      <Section title="Policy over the whole state space">
-        {agent.stateRep === 'relative' ? (
-          <PolicyMap agent={agent} current={current} selected={pinned} onSelect={setPinned} />
-        ) : (
-          <p className="text-gray-400">
-            This level's agent sees its exact cell, so it has too many states for a 5 x 5 map. Its policy is painted on the floor instead.
-          </p>
-        )}
-      </Section>
-
-      <p className="text-gray-500 mt-2">The floor shows the same policy in world space: tile shade = V, cone = greedy move, line = recent path.</p>
+      <p className="text-gray-500 mt-2">The floor shows the same network everywhere at once: tile shade = best Q-value from that cell, cone = the move it would make, line = recent path.</p>
     </div>
   );
 }

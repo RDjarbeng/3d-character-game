@@ -59,48 +59,6 @@ const BASE: VariantConfig = {
 
 const v = (label: string, over: Partial<VariantConfig>): VariantConfig => ({ ...BASE, ...over, label });
 
-/** The same three learners against the two hand-made players, on one level. */
-function whyLearn(level: LevelId, title: string, question: string, reading: string): ExperimentSpec {
-  const on = { level, epsilonDecay: 1000 };
-  return {
-    id: `why-${level}`,
-    title,
-    question,
-    reading,
-    variants: [
-      v('Script: walk to the nearest pillar', { ...on, player: 'script' }),
-      v('Planner: told the rules', { ...on, player: 'planner' }),
-      v('Q-learning, 25 states (sees no floor)', { ...on, stateRep: 'relative' }),
-      v('Q-learning, cell + target', { ...on, stateRep: 'cell-target' }),
-      v('Q-learning, cell + pillars left', { ...on, stateRep: 'absolute' }),
-    ],
-    episodes: 2000,
-    seeds: 5,
-    evalEvery: 100,
-  };
-}
-
-const WHY: ExperimentSpec[] = [
-  whyLearn(
-    'open',
-    'Script vs learning: Open floor',
-    'A hand-written script that walks to the nearest pillar against an agent that learns. On the open floor nothing is hidden.',
-    'With nothing hidden in the level, the script clears every start without any training, and the learners only match it after practice. Learning earns nothing here. The planner is a few steps faster because it also picks the best order of pillars.'
-  ),
-  whyLearn(
-    'mud',
-    'Script vs learning: Mud',
-    'Mud covers the straight roads out of the middle. Nobody tells the players; a move that starts in mud fails two times in three.',
-    'The script still clears every start, but it walks through the mud every time. The learners never see the rule either, yet the cell + target learner finds the dry routes and gets close to the planner, which was given the rules. The full-state learner is too slow to learn the routes separately for every set of pillars left, so it stays level with the script.'
-  ),
-  whyLearn(
-    'moat',
-    'Script vs learning: Moat',
-    'A ring of pits around the middle with two narrow bridges. Fall in and you start again from the middle. No pillar lines up with a bridge.',
-    'The script walks straight at the nearest pillar, falls in, respawns and does it again, so it almost never finishes. To succeed you have to walk away from the pillar first, to a bridge. The full-state learner learns this from falling and reaches the planner. The 25-state learner cannot see the floor, and the cell + target learner mixes up situations with different pillars left, so both stay unreliable. Learning only helps when the agent can perceive what matters.'
-  ),
-];
-
 export const PRESETS: ExperimentSpec[] = [
   {
     id: 'hitbox',
@@ -166,7 +124,7 @@ export const PRESETS: ExperimentSpec[] = [
     seeds: 5,
     evalEvery: 40,
   },
-  ...WHY,
+
 ];
 
 export interface EvalPoint {

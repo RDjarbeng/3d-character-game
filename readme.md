@@ -1,97 +1,98 @@
 # 3D Game with Three.js and Reinforcement Learning
 
-Welcome to the repository for my 3D game project, which incorporates Three.js for 3D rendering and a reinforcement learning (RL) agent to enhance gameplay dynamics. This project features a robot and an 'alien' character navigating through a custom-designed 3D environment.
+Watch a neural network learn 8 levels from scratch in your browser, as one of three characters that each move in their own way, and see it forget the early levels if you train it in order. Built with Three.js and React; the reinforcement learning (RL) code is written from scratch in TypeScript.
 
 ## Project Overview
 
-- **Gameplay Objective**: The primary goal is to minimize the time it takes for the RL agent to destroy all the pillars within the environment. Each pillar, when destroyed, scores 100 points, adding a competitive edge to the gameplay.
+To run it: `npm install`, then `npm run dev`, and open http://localhost:5173.
 
-- **Environment**: A 3D space where the robot and 'alien' character interact with pillars. Here's a visual representation of the game:
-  ![Game Environment](https://github.com/user-attachments/assets/bacb732f-66fa-417e-9b86-0d1a4e79ad4c)
+The game has 8 levels. Each one has the same 8 pillars around the arena and a different floor: mud, pits, ice, walls, narrow ledges. Break every pillar to clear the level. You can play any of three characters yourself with the arrow keys, or press the robot button and watch an AI learn to play from nothing.
 
-## Reinforcement Learning Agent
+| Level | Name | What it asks for |
+|---|---|---|
+| 1 | First steps | Walk to the pillars. |
+| 2 | Mud | Find the dry way round. A move that starts in mud fails 3 times in 4. |
+| 3 | Moat | A ring of pits with two bridges. Walk away from the goal to reach a bridge. |
+| 4 | Dead ends | Walled cups in front of four pillars. Back out of a dead end. |
+| 5 | Ice rink | Ice keeps you sliding; only two edges of the rink have no pits. |
+| 6 | Ledges | Zig-zag paths one cell wide over pits. |
+| 7 | Stepping stones | A checkerboard of pits that only a jump can cross, plus one long walking route. |
+| 8 | Gauntlet | Everything at once. |
 
-Each character learns by trial and error (tabular Q-learning) to find and smash all 8 pillars in as few steps as it can.
+The three characters move in different ways, so each has levels it finds easy and hard:
 
-The agent sees one thing: where the nearest standing pillar is. The left-right gap and the forward-back gap are each rounded to one of 5 values (far left, left, level, right, far right, and the same for forward and back), which gives 5 times 5 = 25 states. It moves up, down, left or right. For training it gets +10 per pillar (the 100 points on screen are only the score), a cost of 0.05 per step, and the distance it closed toward the nearest pillar that step, which is negative when it moves away.
+- **Robot (walker)**: one cell per step and stops dead. Slides across ice. Cannot cross a gap.
+- **Rolling Alien (roller)**: pushes to build speed up to 2 cells per step and keeps rolling. Its eye is a lump: rolling sideways it vaults over it and hops, and at full speed the lump bounces it over a one-cell gap. No grip on ice; mud stops it.
+- **Hopper**: jumps two cells, clearing a gap or a mud cell in between, then needs one step to wind up again. Grips ice.
 
-- Before you first see it, each agent practises for 400 episodes on a copy of the game that runs without graphics. This takes about a second. Exploration starts at 100% random moves and falls to 2% over 300 episodes.
-- The Robot and the Alien each have their own agent, trained with their own hitbox. They used to share one table trained with the Robot's hitbox, and the Alien then got stuck one step short of pillars. The Robot hits a pillar from two steps away, so it seldom stands one step away and learns those states poorly; the Alien needs that last step every time.
-- Press the robot button at the top right to let the AI play. It keeps learning, and each time it clears the board a new episode starts from a random cell. You can run it at 1x, 4x, 16x or 64x speed and watch its learning curve grow.
+## The AI: one network per character, learning as it plays
 
-## Levels: when learning beats a script
+Each character has one neural network (a Deep Q-Network): 163 inputs, two hidden layers of 64 units and 4 outputs, about 15,000 weights. It starts untrained: the first episodes are random moves, and you can watch it improve. At 32x speed an untrained Robot clears level 1 within about 20 seconds (roughly 5,000 steps). The network panel at the bottom right, shown while the AI plays, also has "Use offline-trained model": a network already trained on all 8 levels, if you would rather start from one that clears most of them.
 
-On the open floor you could skip learning. A [ten-line script](src/ai/baselines.ts) that walks along the longer gap toward the nearest pillar clears every start in about 50 steps, with no training. The learning agent does slightly better (45 steps), but it needs training and the script does not.
+The network sees what is around it and nothing else:
 
-Learning pays off when the level has rules the programmer did not write into the script. The game has three levels (pick one at the top of the screen). Nothing tells the script or the learner what the floor does:
+- the 5 by 5 patch of floor around it (mud, pit, ice, wall, pillar),
+- range sensors in 8 directions that report how far away the nearest pit, wall, mud and ice are,
+- the direction and distance to the nearest pillar,
+- its own motion (the roller's speed, whether the hopper is winding up).
 
-- **Open floor**: nothing hidden.
-- **Mud**: mud covers the straight roads out of the middle, and a dry route goes round it. A move that starts in mud fails two times in three, and you stay where you are.
-- **Moat**: a ring of pits with two narrow bridges. Fall in and you start again from the middle. No pillar lines up with a bridge, so walking straight at a pillar always ends in a pit.
+Nothing in that tells it which level it is on, so the same network can play every level, and anything it learns on one level can be used on the next. It is rewarded for breaking pillars, pays a small cost per step, and gets a little reward for each step that brings it closer to the nearest pillar. With "Next level at 8 of 10" ticked, it moves up a level once it clears 8 of its last 10 episodes, so you can watch it work through the game.
 
-Each level compares the learning agent with two hand-made players. The **script** is the program above. The **planner** is handed the level's true rules and computes the route with the fewest steps on average (value iteration), so it is the best a player can expect to do. You can switch between all three under "Who plays" in the AI panel, or compare them in the Training Lab (the "Script vs learning" tabs).
+## What the experiments show
 
-The table gives results from 32 fixed start cells, averaged over 5 training seeds, after 2,000 training episodes. Success means clearing all 8 pillars within 300 steps; steps is the average number of steps to clear, with failures counted as 300. Every 100% below held on every seed.
+`npm run curriculum` trains every character on all 8 levels and spends the same number of training steps (30,000 per level) four ways:
 
-| Level | Script | Learner A: cell + nearest pillar | Learner B: cell + pillars left | Planner (told the rules) |
-|---|---|---|---|---|
-| Open floor | 100%, 50 steps | 100%, 45 steps | 100%, 50 steps | 100%, 44 steps |
-| Mud | 100%, 56 steps | 100%, 49 steps | 100%, 56 steps | 100%, 47 steps |
-| Moat | 9% success | 85%, 102 steps | 100%, 52 steps | 100%, 46 steps |
+1. **In order**: one network through levels 1 to 8, the way a player would progress.
+2. **In order with rehearsal**: the same, but on each new level half the episodes replay a random earlier level.
+3. **Mixed**: one network that gets a random level every episode, from the start.
+4. **Fresh**: a new network for each level, trained only on that level. This is the comparison point: eight specialists.
 
-On the Moat the script falls in, respawns and makes the same move again, so it almost never finishes. To succeed a player has to walk away from the pillar first, toward a bridge. Learner B works this out from falling, and ends within 6 steps of the planner without ever being told where the pits are. Training it takes about 1.5 seconds on a laptop (1,500 episodes). A script could only do the same if someone first mapped the pits and wrote the detour in by hand, and again for every new level.
+Each run is repeated with 3 random seeds. Success is the share of 24 fixed start cells from which the network clears the level within 300 steps, with no random moves. The Training Lab draws all of it ("Levels and bodies" tab). The table gives average success over the 8 levels. For the first three columns, the one network left at the end of training is tested on every level. For the fresh column, each level's network is tested on its own level. The script never trains.
 
-What the learner does not find by itself is how to describe the situation. A person chose both state designs, and neither one wins everywhere:
+| Character | In order | In order with rehearsal | Mixed | 8 fresh networks, one per level | Script (no learning) |
+|---|---|---|---|---|---|
+| Robot | 16% | 48% | 64% | 66% | 42% |
+| Rolling Alien | 75% | 84% | 85% | 79% | 72% |
+| Hopper | 36% | 69% | 70% | 74% | 83% |
 
-- Learner A (2,312 states) shares what it learns across every set of pillars left, so it finds the dry route through Mud. On the Moat it reaches only 85%. The likely reason is that same sharing: standing on the same cell, heading for the same pillar, can call for a different bridge depending on which pillars are already gone, and A cannot tell those cases apart.
-- Learner B (about 74,000 states) tells them apart and solves the Moat, but it has to learn each set of pillars left separately, so in 2,000 episodes it never finds the Mud route (56 steps, level with the script).
-- The 25-state agent from the open floor sees only where the nearest pillar is, not the floor. On the Moat it reaches 73%: well above the script's 9%, short of 100% because it cannot see the pits.
+What this shows:
 
-In the game each level uses the learner that did best on it. With Learner B on every level, the learner still beats the script on the Moat and ties it elsewhere.
+- **Training in order forgets.** After level 8, the Robot's network clears level 1 from only 36% of starts and Mud from none. It had 100% and 64% on those levels when it finished them. This is catastrophic forgetting: new levels overwrite what the network learned on old ones.
+- **Mixing levels prevents it.** One network that sees a random level every episode ends up about as good as eight separate networks, one per level. Rehearsing old levels gets the Robot about two-thirds of the way (16% to 48%, against 64% mixed) and the other two all the way.
+- **Earlier levels give a head start, but not a faster finish.** After its first 3,750 steps on a new level, the network carried over from earlier levels already succeeds more often than a fresh one: Rolling Alien 51% against 28%, Hopper 34% against 4%. The Robot gets no head start (3% against 1%). Averaged over the whole training budget, none of them learns faster, and the Robot learns slower (30% against 36% on levels 2 to 8).
+- **Each body has levels it is best at, though few hold up at 3 seeds.** Comparing fresh networks, three differences hold on every seed: the Robot is best on Dead ends (92%, where precise single steps matter), the Rolling Alien is best on Stepping stones (93%, bouncing over the gaps), and the Hopper beats the Rolling Alien on the Ice rink (82% against 49%). The other per-level rankings change from seed to seed.
+- **Learning does not always beat a script.** For the Robot and the Rolling Alien, the learned network beats a hand-written "head for the nearest pillar" script. For the Hopper the script wins (83%, against 70% for the mixed network and 74% for fresh ones), because its jumps clear most hazards without any planning.
 
-In short: use a script when you know the rules, and let the agent learn when the level has rules you did not write down.
+These numbers come from 3 seeds and vary a lot between them: one network's final success on a level can differ by up to 75 points from seed to seed (the Robot on the Ice rink). Trust the averages over all 8 levels more than any single level. To rerun: `npm run curriculum -- run walker 1` for each character and seed (each run took about 27 minutes, with all 9 running at once on a 12-thread CPU), then `npm run curriculum -- merge`. The offline models come from `npm run train-models -- walker` (and `roller`, `hopper`), trained the mixed way.
 
 ## Diagnostics mode (press D)
 
-Diagnostics shows what the agent knows and why it makes each move, live, while the AI or you are playing.
+Diagnostics shows what the network sees and how it decides, live:
 
-![Diagnostics mode: Q-values and last update on the left, value and policy painted on the floor, learning curve on the right](docs/diagnostics.png)
+![Diagnostics mode: the network's view, Q-values and loss on the left, values painted on the floor, learning curve on the right](docs/diagnostics.png)
 
-- The Q-values, exploration probability and visit count of each action in the current state.
-- The last update written out step by step: the reward split into step cost, pillar bonus and shaping, the target, the TD error (how wrong the old estimate was) and the Q-value before and after.
-- A trace of recent TD errors. When it flattens near zero, the agent has stopped being surprised and has converged.
-- The whole policy as a 5 by 5 map of the 25 states. Click a cell to inspect it.
-- The same policy painted on the arena floor: each tile is shaded by how much the agent values standing there, a cone shows the move it would make, and a line shows its recent path.
+- The 5 by 5 patch of floor the network sees, its motion, and the distance to the nearest pillar.
+- The four Q-values for the current position (the network's estimate of future reward for each move) and whether the last move was random or chosen.
+- The training loss, the replay memory size and the exploration rate.
+- On the floor, the network's value of standing on each cell, a cone for the move it would make there, and its recent path. This redraws as it learns.
 
 ## Training Lab (press L)
 
-The Lab answers questions about the agent with experiments, and draws the learning curves as they come in. It trains many fresh agents on the graphics-free copy of the game, in a background thread so the game stays smooth.
+The Lab has two sections. "Levels and bodies" shows the results above. "Open floor experiments" holds the first round of experiments, done on level 1 with a simple table of Q-values instead of a network. They run in a background thread, repeat each variant with several random seeds and draw a 95% confidence band:
 
-![Training Lab: learning curves with 95% confidence bands for four variants](docs/training-lab.png)
-
-Every variant is trained from scratch several times with different random seeds, and every variant gets the same seeds, so any gap between curves comes from the variant itself. Each curve is the mean over seeds with a 95% confidence band. Progress is measured with a separate test in which the agent makes no random moves. **Success** is the share of 32 fixed start cells from which the agent clears all 8 pillars within 300 steps.
-
-The table gives success after the last training episode, as the mean over seeds, with the 95% confidence interval after the plus or minus sign.
+![Training Lab: results across levels and characters](docs/training-lab.png)
 
 | Experiment (seeds, episodes) | What it compares | Result |
 |---|---|---|
-| Hitbox shift (8, 400) | Training with the Robot's hitbox against training with the hitbox the agent is tested on | Trained and tested as the Alien: 100% (plus or minus 0) on every seed. Trained as the Robot and tested as the Alien: 94.5% (plus or minus 2.8). Trained and tested as the Robot: 97.3% (plus or minus 2.9), with dips to about 60% late in training |
-| Reward shaping (8, 400) | No shaping, the textbook discounted shaping from [Ng, Harada and Russell (1999)](https://people.eecs.berkeley.edu/~pabbeel/cs287-fa09/readings/NgHaradaRussell-shaping-ICML1999.pdf), and the undiscounted shaping the game uses | No shaping: 84.8%. Both shaped versions: 100%. The game skips the textbook form because it pays a little reward for standing still against a wall, which trapped the agent in earlier testing |
-| Q-learning vs SARSA (8, 400) | Q-learning, SARSA and Expected SARSA | All reach 100%; at 8 seeds the differences are within noise |
-| State representation x reward (5, 800) | The 25-state view against the exact position plus which pillars are left (17 by 17 cells times 256 pillar combinations, about 74,000 states), each with and without shaping | Without shaping, the 74,000-state agent fails every test for the first 480 episodes and ends at 65%. With shaping, both reach 100% |
+| Hitbox shift (8, 400) | The Robot breaks a pillar from 1.05 units away, the Alien from 0.9. This trains with one and tests with the other, like training on one body and deploying on another | Trained and tested as the Alien: 100% on every seed. Trained as the Robot and tested as the Alien: 94.5% (plus or minus 2.8) |
+| Reward shaping (8, 400) | No shaping, the textbook discounted shaping from [Ng, Harada and Russell (1999)](https://people.eecs.berkeley.edu/~pabbeel/cs287-fa09/readings/NgHaradaRussell-shaping-ICML1999.pdf), and the undiscounted shaping used here. Only the textbook form is guaranteed to leave the best policy unchanged | No shaping: 84.8%. Both shaped versions: 100%, so the undiscounted form did not hurt here |
+| Q-learning vs SARSA (8, 400) | Q-learning, SARSA and Expected SARSA | All reach 100%; the area under the success curve is 96% to 98% for all three, within each other's bands |
+| State representation x reward (5, 800) | A 25-state view against the exact position plus which pillars are left (about 74,000 states), each with and without shaping | Without shaping, the 74,000-state agent fails every test for 480 episodes and ends at 65%. With shaping, both reach 100% |
 
-The last row shows that a dense reward and a good state design can stand in for each other. Without shaping, the agent only learns about a state after it stumbles onto a pillar from there by chance. With 74,000 states that takes hundreds of episodes, while the 25-state view reuses what it learns at one pillar for all the others. With shaping, a single visit already tells the agent which way is closer, so the big table catches up. In practice: if you cannot design a compact state, shape the reward, and the other way round.
-
-You can download the raw runs as CSV, or run the same experiments in the terminal and get the same numbers:
-
-```bash
-npm run experiment            # all four experiments
-npm run experiment hitbox     # one experiment; IDs: hitbox, shaping, algorithms, representation
-```
+`npm run experiment` reruns these in the terminal with the same numbers.
 
 ## Features
 
-- **Lumpy Alien**: the Rolling Alien's eye is a lump that sticks out past its body. Rolling forward or back it moves smoothly; rolling sideways the lump catches the floor once per turn, so the Alien vaults over it, hops, spins in the air and lands with a small bounce. The game runs at 12 steps a second with smooth animation in between, slow enough to see each turn. The lump is cosmetic: the hitbox and the AI's moves are unchanged, so it makes no difference to learning.
 - **Destruction Mechanics**: The game features dynamic explosions when the character impacts a pillar, enhancing the visual and interactive experience.
 - **Scoring System**: Each pillar destroyed awards the player 100 points, encouraging efficiency and strategy in gameplay.
 
