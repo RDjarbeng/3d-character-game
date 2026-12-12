@@ -2,21 +2,21 @@ import { useMemo, useRef, type ComponentRef } from 'react';
 import { useFrame } from '@react-three/fiber';
 import { Line } from '@react-three/drei';
 import * as THREE from 'three';
-import { QAgent } from '../ai/QAgent';
-import { ACTIONS, GRID, SPEED, Vec3, stateKey } from '../ai/env';
-import { telemetry } from '../ai/telemetry';
+import { CELL, N, toWorld } from '../ai/world';
+import { GameSession } from '../game/session';
 import { SERIES, valueColor } from './viz';
 
-const CELLS: Vec3[] = GRID.flatMap(x => GRID.map(z => [x, 0, z] as Vec3));
-// Rotation (about y) that points a cone lying along +z towards each action.
-const YAW: Record<string, number> = { down: 0, up: Math.PI, right: Math.PI / 2, left: -Math.PI / 2 };
+const CELLS: [number, number][] = [];
+for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) CELLS.push([i, j]);
+// Rotation (about y) that points a cone lying along +z toward each action (up, down, left, right).
+const YAW = [Math.PI, 0, -Math.PI / 2, Math.PI / 2];
 
 /**
- * The learned value function and greedy policy painted onto the arena: for every
- * cell, the state the agent would see there (given the pillars still standing),
- * shaded by V(s) = max_a Q(s,a), with a cone for the greedy action.
+ * What the network has learned, painted on the floor: each free cell is shaded
+ * by V = max Q of the view from that cell, with a cone for the move it would
+ * make. It is recomputed as the network learns, so you can watch it form.
  */
-export function ValueOverlay({ agent }: { agent: QAgent }) {
+export function ValueOverlay({ session }: { session: GameSession }) {
   const tiles = useRef<THREE.InstancedMesh>(null);
   const cones = useRef<THREE.InstancedMesh>(null);
   const frame = useRef(0);
@@ -26,42 +26,46 @@ export function ValueOverlay({ agent }: { agent: QAgent }) {
   const color = useMemo(() => new THREE.Color(), []);
 
   useFrame(() => {
-    if (frame.current++ % 6 !== 0 || !tiles.current || !cones.current) return;
-    const remaining = telemetry.remaining.length ? telemetry.remaining : [];
-    const states = CELLS.map(c => stateKey(c, remaining));
-    const vals = states.map(s => Math.max(...agent.peekQ(s)));
-    const lo = Math.min(...vals);
-    const hi = Math.max(...vals);
-    CELLS.forEach((c, i) => {
-      tmp.position.set(c[0], 0.02, c[2]);
+    if (frame.current++ % 10 !== 0 || !tiles.current || !cones.current) return;
+    const w = session.world;
+    const free = CELLS.map(([i, j]) => {
+      const t = w.tile(i, j);
+      return t !== 'pit' && t !== 'wall';
+    });
+    const qs = CELLS.map(([i, j], k) => (free[k] ? session.qAt(i, j) : null));
+    const vals = qs.map(q => (q ? Math.max(...q) : NaN));
+    const live = vals.filter(Number.isFinite);
+    const lo = Math.min(...live);
+    const hi = Math.max(...live);
+    CELLS.forEach(([i, j], k) => {
+      tmp.position.set(toWorld(i), 0.02, toWorld(j));
       tmp.rotation.set(-Math.PI / 2, 0, 0);
-      tmp.scale.set(1, 1, 1);
+      tmp.scale.setScalar(free[k] ? 1 : 0);
       tmp.updateMatrix();
-      tiles.current!.setMatrixAt(i, tmp.matrix);
-      color.set(valueColor(hi > lo ? (vals[i] - lo) / (hi - lo) : 0.5));
-      tiles.current!.setColorAt(i, color);
+      tiles.current!.setMatrixAt(k, tmp.matrix);
+      color.set(valueColor(hi > lo ? (vals[k] - lo) / (hi - lo) : 0.5));
+      tiles.current!.setColorAt(k, color);
 
-      const seen = agent.hasState(states[i]);
-      const q = agent.peekQ(states[i]);
-      const a = ACTIONS[q.indexOf(Math.max(...q))];
-      tmp.position.set(c[0], 0.08, c[2]);
+      const q = qs[k];
+      const a = q ? q.indexOf(Math.max(...q)) : 0;
+      tmp.position.set(toWorld(i), 0.08, toWorld(j));
       tmp.rotation.set(Math.PI / 2, YAW[a], 0, 'YXZ');
-      tmp.scale.setScalar(seen && states[i] !== 'done' ? 1 : 0);
+      tmp.scale.setScalar(q ? 1 : 0);
       tmp.updateMatrix();
-      cones.current!.setMatrixAt(i, tmp.matrix);
+      cones.current!.setMatrixAt(k, tmp.matrix);
     });
     tiles.current.instanceMatrix.needsUpdate = true;
     if (tiles.current.instanceColor) tiles.current.instanceColor.needsUpdate = true;
     cones.current.instanceMatrix.needsUpdate = true;
 
-    const pts = telemetry.trail.map(p => [p[0], 0.06, p[2]] as [number, number, number]);
+    const pts = session.trail.map(([i, j]) => [toWorld(i), 0.06, toWorld(j)] as [number, number, number]);
     if (pts.length >= 2 && lineRef.current) {
       lineRef.current.geometry.setPositions(pts.flat());
       trail.current = pts;
     }
   });
 
-  const size = SPEED * 0.92;
+  const size = CELL * 0.92;
   return (
     <group>
       <instancedMesh ref={tiles} args={[undefined, undefined, CELLS.length]} renderOrder={1}>

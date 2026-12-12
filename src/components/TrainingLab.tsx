@@ -13,6 +13,7 @@ import {
 } from '../ai/experiment';
 import type { WorkerIn, WorkerOut } from '../ai/trainer.worker';
 import { SERIES, INK, SURFACE, axisProps, downloadFile } from './viz';
+import { CurriculumResults } from './CurriculumResults';
 
 interface RunState {
   spec: ExperimentSpec;
@@ -21,6 +22,25 @@ interface RunState {
   status: 'idle' | 'running' | 'done' | 'stopped' | 'error';
   ms?: number;
   error?: string;
+}
+
+/**
+ * Learners take the categorical colours in order. The two hand-made players
+ * (they don't learn) are drawn as neutral dashed reference lines.
+ */
+function seriesStyle(spec: ExperimentSpec, i: number): { color: string; dash?: string; baseline: boolean } {
+  const player = spec.variants[i].player ?? 'learner';
+  if (player === 'script') return { color: INK.secondary, dash: '6 4', baseline: true };
+  if (player === 'planner') return { color: INK.primary, dash: '2 3', baseline: true };
+  const learnerIndex = spec.variants.slice(0, i).filter(v => (v.player ?? 'learner') === 'learner').length;
+  return { color: SERIES[learnerIndex], baseline: false };
+}
+
+function describe(v: ExperimentSpec['variants'][number]): string {
+  const level = v.level && v.level !== 'open' ? `${v.level} level, ` : '';
+  if (v.player === 'script') return `${level}hand-written, no training, knows nothing about the floor`;
+  if (v.player === 'planner') return `${level}value iteration on the true rules of the level (an upper bound)`;
+  return `${level}${v.algorithm}, ${v.stateRep} state, ${v.shaping === 'none' ? 'sparse reward' : `${v.shaping} shaping`}, train hitbox ${v.trainRadius}, test hitbox ${v.evalRadius}, ${v.randomStart ? 'random starts' : 'starts at centre'}`;
 }
 
 // Results survive closing the panel (module scope, per preset).
@@ -49,7 +69,7 @@ function ChartTooltip({ active, payload, label, spec }: { active?: boolean; payl
         const band = p.payload[`b${vi}`] as [number, number] | undefined;
         return (
           <div key={String(p.dataKey)} style={{ color: INK.secondary, display: 'flex', gap: 6, alignItems: 'center' }}>
-            <span style={{ width: 8, height: 8, borderRadius: 2, background: SERIES[vi], display: 'inline-block' }} />
+            <span style={{ width: 8, height: 8, borderRadius: 2, background: seriesStyle(spec, vi).color, display: 'inline-block' }} />
             <span>{spec.variants[vi].label}:</span>
             <span style={{ color: INK.primary }}>{(p.value as number).toFixed(1)}</span>
             {band && <span>[{band[0].toFixed(1)}, {band[1].toFixed(1)}]</span>}
@@ -75,12 +95,17 @@ function CurveChart({ run, metric, title, note, domain }: { run: RunState } & (t
             <XAxis dataKey="episode" type="number" domain={[0, run.spec.episodes]} {...axisProps} />
             <YAxis domain={domain ?? ['auto', 'auto']} allowDataOverflow={!!domain} {...axisProps} />
             <Tooltip content={<ChartTooltip spec={run.spec} />} />
-            {run.spec.variants.map((_, i) => (
-              <Area key={`b${i}`} dataKey={`b${i}`} stroke="none" fill={SERIES[i]} fillOpacity={0.16} isAnimationActive={false} legendType="none" activeDot={false} />
-            ))}
-            {run.spec.variants.map((v, i) => (
-              <Line key={`m${i}`} dataKey={`m${i}`} name={v.label} stroke={SERIES[i]} strokeWidth={2} dot={false} isAnimationActive={false} />
-            ))}
+            {run.spec.variants.map((_, i) =>
+              seriesStyle(run.spec, i).baseline ? null : (
+                <Area key={`b${i}`} dataKey={`b${i}`} stroke="none" fill={seriesStyle(run.spec, i).color} fillOpacity={0.16} isAnimationActive={false} legendType="none" activeDot={false} />
+              )
+            )}
+            {run.spec.variants.map((v, i) => {
+              const st = seriesStyle(run.spec, i);
+              return (
+                <Line key={`m${i}`} dataKey={`m${i}`} name={v.label} stroke={st.color} strokeDasharray={st.dash} strokeWidth={st.baseline ? 1.5 : 2} dot={false} isAnimationActive={false} />
+              );
+            })}
             <Legend wrapperStyle={{ fontSize: 11, color: INK.secondary }} />
           </ComposedChart>
         </ResponsiveContainer>
@@ -115,13 +140,13 @@ function ResultsTable({ run }: { run: RunState }) {
         {rows.map((r, i) => (
           <tr key={r.label}>
             <td className="font-sans text-gray-100">
-              <span className="inline-block w-2 h-2 rounded-sm mr-1.5" style={{ background: SERIES[i] }} />
+              <span className="inline-block w-2 h-2 rounded-sm mr-1.5" style={{ background: seriesStyle(run.spec, i).color }} />
               {r.label}
             </td>
             <td className="text-right">{r.successRate.toFixed(1)} ± {ci(i).toFixed(1)}</td>
             <td className="text-right">{r.successAuc.toFixed(1)}</td>
             <td className="text-right">{r.evalSteps.toFixed(0)}</td>
-            <td className="text-right">{Math.round(r.statesSeen).toLocaleString()}</td>
+            <td className="text-right">{seriesStyle(run.spec, i).baseline ? 'n/a' : Math.round(r.statesSeen).toLocaleString()}</td>
           </tr>
         ))}
       </tbody>
@@ -138,6 +163,7 @@ function toCsv(run: RunState): string {
 }
 
 export function TrainingLab({ onClose }: { onClose: () => void }) {
+  const [section, setSection] = useState<'levels' | 'tabular'>('levels');
   const [presetId, setPresetId] = useState(PRESETS[0].id);
   const preset = PRESETS.find(p => p.id === presetId)!;
   const [seeds, setSeeds] = useState(preset.seeds);
@@ -218,6 +244,24 @@ export function TrainingLab({ onClose }: { onClose: () => void }) {
           </button>
         </header>
 
+        <div className="flex gap-1 mt-3 border-b border-white/10" role="tablist" aria-label="Lab section">
+          {([['levels', 'Levels and bodies (neural network)'], ['tabular', 'Open floor experiments (Q-table)']] as const).map(([id, label]) => (
+            <button
+              key={id}
+              role="tab"
+              aria-selected={section === id}
+              onClick={() => setSection(id)}
+              className={`px-3 py-1.5 text-xs -mb-px border-b-2 ${section === id ? 'border-white text-white' : 'border-transparent text-gray-400 hover:text-gray-200'}`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+
+        {section === 'levels' && <CurriculumResults />}
+        {section === 'tabular' && (
+        <>
+
         <nav className="flex flex-wrap gap-1 mt-3" role="tablist">
           {PRESETS.map(p => (
             <button
@@ -237,8 +281,8 @@ export function TrainingLab({ onClose }: { onClose: () => void }) {
         <ul className="text-xs text-gray-400 mt-1 list-disc pl-5">
           {preset.variants.map((v, i) => (
             <li key={v.label}>
-              <span className="inline-block w-2 h-2 rounded-sm mr-1.5" style={{ background: SERIES[i] }} />
-              {v.label}: {v.algorithm}, {v.stateRep} state, {v.shaping === 'none' ? 'sparse reward' : `${v.shaping} shaping`}, train hitbox {v.trainRadius}, test hitbox {v.evalRadius}, {v.randomStart ? 'random starts' : 'starts at centre'}
+              <span className="inline-block w-2 h-2 rounded-sm mr-1.5" style={{ background: seriesStyle(preset, i).color }} />
+              {v.label}: {describe(v)}
             </li>
           ))}
         </ul>
@@ -300,6 +344,8 @@ export function TrainingLab({ onClose }: { onClose: () => void }) {
               <span className="text-gray-500 self-center">Default seeds, same numbers headless: <code>npm run experiment {run.spec.id}</code></span>
             </div>
           </>
+        )}
+        </>
         )}
       </div>
     </aside>

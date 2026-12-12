@@ -1,8 +1,9 @@
-import { useRef, useState, useEffect } from 'react';
+import { useRef, useState, useEffect, useMemo } from 'react';
 import { Box } from '@react-three/drei';
 import { Environment as DreiEnvironment } from '@react-three/drei';
 import { useFrame } from '@react-three/fiber';
 import * as THREE from 'three';
+import { CELL, LevelDef, N, Tile, toWorld } from '../ai/world';
 
 interface ExplosionParticle {
   position: THREE.Vector3;
@@ -73,26 +74,63 @@ function Explosion({ position, onComplete }: { position: [number, number, number
 }
 
 interface EnvironmentProps {
-  destroyedPillars: [number, number, number][];
-  onPillarDestroyed: (position: [number, number, number]) => void;
+  level: LevelDef;
+  /** Indices of pillars broken so far, in order. */
+  destroyed: number[];
   /** Off when the AI runs faster than real time: hundreds of explosions a second would bury the scene. */
   triggerExplosion?: boolean;
 }
 
-export function Environment({ destroyedPillars, triggerExplosion = true }: EnvironmentProps) {
+const TILE_LOOK: Record<Exclude<Tile, 'floor' | 'wall'>, { color: string; y: number; opacity?: number }> = {
+  mud: { color: '#5b4128', y: 0.004 },
+  pit: { color: '#05060a', y: 0.006 },
+  ice: { color: '#a5d8ff', y: 0.005, opacity: 0.75 },
+};
+
+/** Mud, pits and ice as flat squares on the platform; walls as low blocks. */
+function LevelFloor({ level }: { level: LevelDef }) {
+  const cells = useMemo(
+    () =>
+      level.tiles.flatMap((tile, k) => (tile === 'floor' ? [] : [{ k, x: toWorld(k % N), z: toWorld(Math.floor(k / N)), tile }])),
+    [level]
+  );
+  return (
+    <group>
+      {cells.map(c =>
+        c.tile === 'wall' ? (
+          <Box key={c.k} args={[CELL, 0.6, CELL]} position={[c.x, 0.3, c.z]} castShadow receiveShadow>
+            <meshStandardMaterial color="#718096" />
+          </Box>
+        ) : (
+          <mesh key={c.k} position={[c.x, TILE_LOOK[c.tile].y, c.z]} rotation={[-Math.PI / 2, 0, 0]} receiveShadow>
+            <planeGeometry args={[CELL, CELL]} />
+            <meshStandardMaterial
+              color={TILE_LOOK[c.tile].color}
+              roughness={c.tile === 'ice' ? 0.1 : 1}
+              transparent={!!TILE_LOOK[c.tile].opacity}
+              opacity={TILE_LOOK[c.tile].opacity ?? 1}
+            />
+          </mesh>
+        )
+      )}
+    </group>
+  );
+}
+
+export function Environment({ level, destroyed, triggerExplosion = true }: EnvironmentProps) {
   const [explosions, setExplosions] = useState<{ id: number; position: [number, number, number] }[]>([]);
   const nextExplosionId = useRef(0);
+  const pillarPos = (k: number): [number, number, number] => [toWorld(level.pillars[k][0]), 0.75, toWorld(level.pillars[k][1])];
 
-  // Watch for new destroyed pillars and create explosions
+  // A new broken pillar: explode where it stood.
   useEffect(() => {
-    const lastDestroyedPillar = destroyedPillars[destroyedPillars.length - 1];
-    if (lastDestroyedPillar && triggerExplosion) {
-      setExplosions(prev => [...prev.slice(-(MAX_EXPLOSIONS - 1)), {
-        id: nextExplosionId.current++,
-        position: lastDestroyedPillar
-      }]);
+    const last = destroyed[destroyed.length - 1];
+    if (last !== undefined && triggerExplosion) {
+      setExplosions(prev => [...prev.slice(-(MAX_EXPLOSIONS - 1)), { id: nextExplosionId.current++, position: pillarPos(last) }]);
     }
-  }, [destroyedPillars, triggerExplosion]);
+    // pillarPos depends only on level, which resets `destroyed` when it changes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [destroyed, triggerExplosion]);
 
   const removeExplosion = (id: number) => {
     setExplosions(prev => prev.filter(exp => exp.id !== id));
@@ -102,68 +140,31 @@ export function Environment({ destroyedPillars, triggerExplosion = true }: Envir
     <>
       <DreiEnvironment preset="sunset" />
       <ambientLight intensity={0.5} />
-      <directionalLight
-        position={[10, 10, 5]}
-        intensity={1}
-        castShadow
-        shadow-mapSize={[2048, 2048]}
-      />
-      
+      <directionalLight position={[10, 10, 5]} intensity={1} castShadow shadow-mapSize={[2048, 2048]} />
+
       {/* Platform */}
-      <Box 
-        args={[10, 0.5, 10]} 
-        position={[0, -0.25, 0]} 
-        receiveShadow
-      >
+      <Box args={[10, 0.5, 10]} position={[0, -0.25, 0]} receiveShadow>
         <meshStandardMaterial color="#2d3748" />
       </Box>
 
+      <LevelFloor level={level} />
+
       {/* Pillars */}
-      {[...Array(8)].map((_, i) => {
-        const angle = (i / 8) * Math.PI * 2;
-        const radius = 4;
-        const position: [number, number, number] = [
-          Math.cos(angle) * radius,
-          0.75,
-          Math.sin(angle) * radius
-        ];
-
-        // Check if this pillar is destroyed
-        if (destroyedPillars.some(p => 
-          Math.abs(p[0] - position[0]) < 0.1 && 
-          Math.abs(p[2] - position[2]) < 0.1
-        )) {
-          return null;
-        }
-
-        return (
-          <Box
-            key={i}
-            args={[0.4, 1.5, 0.4]}
-            position={position}
-            castShadow
-            receiveShadow
-          >
+      {level.pillars.map((_, k) =>
+        destroyed.includes(k) ? null : (
+          <Box key={k} args={[0.4, 1.5, 0.4]} position={pillarPos(k)} castShadow receiveShadow>
             <meshStandardMaterial color="#4a5568" />
           </Box>
-        );
-      })}
+        )
+      )}
 
       {/* Explosions */}
       {explosions.map(({ id, position }) => (
-        <Explosion
-          key={id}
-          position={position}
-          onComplete={() => removeExplosion(id)}
-        />
+        <Explosion key={id} position={position} onComplete={() => removeExplosion(id)} />
       ))}
 
-      {/* Center marker */}
-      <Box
-        args={[0.5, 0.1, 0.5]}
-        position={[0, 0.01, 0]}
-        receiveShadow
-      >
+      {/* Spawn marker */}
+      <Box args={[0.5, 0.1, 0.5]} position={[toWorld(level.spawn[0]), 0.01, toWorld(level.spawn[1])]} receiveShadow>
         <meshStandardMaterial color="#e53e3e" />
       </Box>
     </>

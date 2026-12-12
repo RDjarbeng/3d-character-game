@@ -1,5 +1,5 @@
 import { saveToLocalStorage, loadFromLocalStorage } from './storage';
-import { ACTIONS, Action, PillarEnv } from './env';
+import { ACTIONS, Action, PillarEnv, StateRep } from './env';
 import { Rng } from './rng';
 
 /**
@@ -21,6 +21,8 @@ export interface AgentOptions {
   epsilonMin?: number;
   epsilonDecayEpisodes?: number;
   rng?: Rng;
+  /** How the game should describe states to this agent (the table itself works with any keys). */
+  stateRep?: StateRep;
 }
 
 /** Everything about the last update, for the diagnostics view. */
@@ -59,6 +61,7 @@ export class QAgent {
   readonly epsilonStart: number;
   readonly epsilonMin: number;
   readonly epsilonDecayEpisodes: number;
+  readonly stateRep: StateRep;
   private episodeCount = 0;
   private updates = 0;
   private lastSave = 0;
@@ -86,6 +89,7 @@ export class QAgent {
     this.epsilonMin = options.epsilonMin ?? 0.02;
     this.epsilonDecayEpisodes = options.epsilonDecayEpisodes ?? 300;
     this.rng = options.rng ?? Math.random;
+    this.stateRep = options.stateRep ?? 'relative';
     if (this.persist) this.loadProgress();
   }
 

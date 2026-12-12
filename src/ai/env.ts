@@ -37,24 +37,62 @@ export function hitDistance(radius: number): number {
   return radius + HIT_MARGIN;
 }
 
-/** One physics tick: returns the clamped next position and the pillars hit on the way. */
+/**
+ * Floor types a level can use. Nothing tells the agent what they do:
+ * - mud:  a move that starts on mud only works one time in three (MUD_GRIP).
+ * - pit:  stepping onto a pit drops you back at the level's spawn point.
+ */
+export type Tile = 'floor' | 'mud' | 'pit';
+export const MUD_GRIP = 1 / 3;
+
+export interface TileMap {
+  tiles: Map<string, Tile>;
+  spawn: Vec3;
+}
+
+export function cellKey(x: number, z: number): string {
+  return `${Math.round(x * 2) / 2},${Math.round(z * 2) / 2}`;
+}
+
+export function tileAt(map: TileMap | undefined, pos: Vec3): Tile {
+  return map?.tiles.get(cellKey(pos[0], pos[2])) ?? 'floor';
+}
+
+/** Pillars within reach of a point (bit i set = pillar i). */
+export function reachMask(x: number, z: number, radius: number): number {
+  let m = 0;
+  for (let i = 0; i < PILLARS.length; i++) {
+    if (Math.hypot(x - PILLARS[i][0], z - PILLARS[i][2]) < hitDistance(radius)) m |= 1 << i;
+  }
+  return m;
+}
+
+/**
+ * One physics tick: returns the clamped next position and the pillars hit on the way.
+ * With a level map, mud can stop a move and a pit sends you back to the spawn point.
+ */
 export function physicsStep(
   pos: Vec3,
   vel: Vec3,
   remaining: number[],
-  radius: number
-): { next: Vec3; hits: number[] } {
-  const raw: Vec3 = [pos[0] + vel[0], pos[1], pos[2] + vel[2]];
-  const hits = remaining.filter(i => {
-    const p = PILLARS[i];
-    return Math.hypot(raw[0] - p[0], raw[2] - p[2]) < hitDistance(radius);
-  });
+  radius: number,
+  map?: TileMap,
+  rng: () => number = Math.random
+): { next: Vec3; hits: number[]; fell: boolean; stuck: boolean } {
+  const moving = vel[0] !== 0 || vel[2] !== 0;
+  const stuck = moving && tileAt(map, pos) === 'mud' && rng() >= MUD_GRIP;
+  const raw: Vec3 = stuck ? [...pos] as Vec3 : [pos[0] + vel[0], pos[1], pos[2] + vel[2]];
   const next: Vec3 = [
     Math.max(-BOUND, Math.min(BOUND, raw[0])),
     raw[1],
     Math.max(-BOUND, Math.min(BOUND, raw[2])),
   ];
-  return { next, hits };
+  if (map && tileAt(map, next) === 'pit') {
+    return { next: [...map.spawn] as Vec3, hits: [], fell: true, stuck: false };
+  }
+  const reach = reachMask(raw[0], raw[2], radius);
+  const hits = remaining.filter(i => reach & (1 << i));
+  return { next, hits, fell: false, stuck };
 }
 
 export function nearest(pos: Vec3, remaining: number[]): { idx: number; dist: number } {
@@ -99,10 +137,23 @@ export function absoluteStateKey(pos: Vec3, remaining: number[]): string {
   return `${Math.round(pos[0] * 2) / 2},${Math.round(pos[2] * 2) / 2}|${mask}`;
 }
 
-export type StateRep = 'relative' | 'absolute';
+/**
+ * Middle ground: the exact grid cell plus which pillar is nearest. 289 x 8 = 2,312
+ * states. It sees the floor (so it can learn where mud and pits are) and shares
+ * what it learns across every combination of pillars already gone.
+ */
+export function cellTargetStateKey(pos: Vec3, remaining: number[]): string {
+  const { idx } = nearest(pos, remaining);
+  if (idx < 0) return 'done';
+  return `${Math.round(pos[0] * 2) / 2},${Math.round(pos[2] * 2) / 2}>${idx}`;
+}
+
+export type StateRep = 'relative' | 'absolute' | 'cell-target';
 
 export function encodeState(rep: StateRep, pos: Vec3, remaining: number[]): string {
-  return rep === 'relative' ? stateKey(pos, remaining) : absoluteStateKey(pos, remaining);
+  if (rep === 'relative') return stateKey(pos, remaining);
+  if (rep === 'cell-target') return cellTargetStateKey(pos, remaining);
+  return absoluteStateKey(pos, remaining);
 }
 
 export const REWARD = {
@@ -162,18 +213,18 @@ export function transitionReward(
   return rewardParts(pos, remaining, next, nextRemaining, hits).total;
 }
 
-/** Grid cells where a fresh episode may start: not already touching a pillar. */
-export function startCells(radius: number): Vec3[] {
+/** Grid cells where a fresh episode may start: not already touching a pillar, not a pit. */
+export function startCells(radius: number, map?: TileMap): Vec3[] {
   const cells: Vec3[] = [];
   for (const x of GRID) for (const z of GRID) {
     const touching = PILLARS.some(p => Math.hypot(x - p[0], z - p[2]) < hitDistance(radius) + SPEED);
-    if (!touching) cells.push([x, 0, z]);
+    if (!touching && tileAt(map, [x, 0, z]) !== 'pit') cells.push([x, 0, z]);
   }
   return cells;
 }
 
-export function randomStart(rng: Rng, radius: number): Vec3 {
-  const cells = startCells(radius);
+export function randomStart(rng: Rng, radius: number, map?: TileMap): Vec3 {
+  const cells = startCells(radius, map);
   return [...cells[Math.floor(rng() * cells.length)]] as Vec3;
 }
 
@@ -187,6 +238,8 @@ export interface EnvOptions {
   /** Start each episode on a random free cell instead of the centre. */
   randomStart?: boolean;
   rng?: Rng;
+  /** Level layout (mud, pits); omit for the open floor. */
+  map?: TileMap;
 }
 
 export interface StepResult {
@@ -210,6 +263,7 @@ export class PillarEnv {
   readonly gamma: number;
   readonly stateRep: StateRep;
   readonly randomStart: boolean;
+  readonly map: TileMap | undefined;
   private rng: Rng;
 
   constructor(opts: EnvOptions = {}) {
@@ -221,6 +275,7 @@ export class PillarEnv {
     this.stateRep = opts.stateRep ?? 'relative';
     this.randomStart = opts.randomStart ?? false;
     this.rng = opts.rng ?? Math.random;
+    this.map = opts.map;
     this.reset();
   }
 
@@ -229,7 +284,11 @@ export class PillarEnv {
   }
 
   reset(start?: Vec3): string {
-    this.pos = start ? [...start] as Vec3 : this.randomStart ? randomStart(this.rng, this.radius) : [0, 0, 0];
+    this.pos = start
+      ? [...start] as Vec3
+      : this.randomStart
+        ? randomStart(this.rng, this.radius, this.map)
+        : this.map ? [...this.map.spawn] as Vec3 : [0, 0, 0];
     this.remaining = PILLARS.map((_, i) => i);
     this.steps = 0;
     return this.state;
@@ -237,7 +296,7 @@ export class PillarEnv {
 
   /** terminal = all pillars gone (no bootstrap); done = terminal or step limit hit. */
   step(action: Action): StepResult {
-    const { next, hits } = physicsStep(this.pos, actionToVelocity(action, this.speed), this.remaining, this.radius);
+    const { next, hits } = physicsStep(this.pos, actionToVelocity(action, this.speed), this.remaining, this.radius, this.map, this.rng);
     const nextRemaining = this.remaining.filter(i => !hits.includes(i));
     const parts = rewardParts(this.pos, this.remaining, next, nextRemaining, hits.length, this.shaping, this.gamma);
     this.pos = next;
